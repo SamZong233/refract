@@ -23,6 +23,8 @@ PORTS = {
         "dsc_patches": ["patches.device.t7001.macos12.impl.rootfs.metal_compiler",
                         "patches.device.t7001.macos12.impl.rootfs.native_rotation",
                         "patches.device.t7001.macos12.impl.rootfs.nanozone",
+                        # OpenGL 走 GPU：libGFXShared 读不到 IOGLBundleName 时用 AppleMetalOpenGLRenderer（跳板占全零区，排在 lse_tramp 前）
+                        "patches.device.t7001.macos12.impl.rootfs.gl_renderer",
                         # 放最后：在其他补丁打完的缓存上找 LSE/CAS/FP16 指令并换成原生跳板
                         "patches.device.t7001.macos12.impl.rootfs.lse_tramp"],
         "bases": {"dt": "dt.base", "kc": "kc.j81_clean"},
