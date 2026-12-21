@@ -258,6 +258,17 @@ def load(name):
     return t
 
 
+def apply_settings(t, overrides):
+    """系统记录里的开关覆盖（config["settings"]，slots set --setting 写入）合到目标清单上，覆盖 ports 的默认值。
+    键只认补丁声明过的（core/patch.declared_settings），由写入方（slots set）校验；这里原样合并，
+    另记一份 t["setting_overrides"] 供日志与指纹使用。返回合并后的覆盖表。"""
+    overrides = dict(overrides or {})
+    for key, value in overrides.items():
+        t[key] = value
+    t["setting_overrides"] = overrides
+    return overrides
+
+
 class ExperimentalTarget(Exception):
     pass
 

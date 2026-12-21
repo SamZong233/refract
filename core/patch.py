@@ -40,6 +40,10 @@ class Patch:
     note = ""
     manual = False   # True: 需人工/多步部署，flow 默认跳过并打印权威路径，除非显式允许
     versions = ()    # 共享补丁限定的系统版本（如 ("ios13", "ios14")）；空表示不限
+    # 本补丁读的配置开关 {ctx.t 的键: 清单没写时的默认值}。声明了的键才能由系统记录覆盖
+    # （slots set --setting，见 declared_settings / core/target.apply_settings）；rootfs 补丁的断点
+    # 与 TrustCache 的指纹都带上这些键的当前值，开关一变就重做（见 setting_values）
+    settings = {}
 
     def __init_subclass__(cls, **kw):
         super().__init_subclass__(**kw)
@@ -88,6 +92,22 @@ def discover(target):
     _REGISTRY[:] = [cls for cls in _REGISTRY if latest[cls.id] is cls]
     _REGISTRY.sort(key=lambda cls: (cls.layer, cls.__module__.rsplit(".", 1)[-1]))
     return list(_REGISTRY)
+
+
+def setting_values(patch, target):
+    """补丁声明的开关在目标里的当前值（清单或系统记录覆盖后的值；都没写取声明的默认值）。"""
+    return {key: target.get(key, default) for key, default in sorted(patch.settings.items())}
+
+
+def declared_settings(target):
+    """目标用到的补丁组里所有补丁声明的开关：{键: (默认值, 声明它的补丁 id 列表)}。默认值是清单里的值
+    （ports 写了的），没写取补丁声明的默认值。不选补丁、不因 feature 未知而退出，只读注册表。"""
+    found = {}
+    for cls in discover(target):
+        for key, default in cls.settings.items():
+            value, owners = found.get(key, (target.get(key, default), []))
+            found[key] = (value, owners + [cls.id])
+    return found
 
 
 def _instances():

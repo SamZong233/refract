@@ -355,7 +355,7 @@ class Flow:
                 log.warn(f"跳过 manual patch {p.id}（加 --allow-manual 才执行）；{p.note}")
                 continue
             marker = os.path.join(ckpt, p.id)
-            marker_version = str(getattr(p, "checkpoint_version", ""))
+            marker_version = self._marker_version(p)
             if resumable and os.path.exists(marker) and not self.ctx.dry_run:
                 if Path(marker).read_text() == marker_version:
                     log.log(f"✓ {p.id} 已完成（断点），跳过")
@@ -369,6 +369,25 @@ class Flow:
                 Path(marker).write_text(marker_version)
             ran += 1
         log.log(f"rootfs {roles} 完成，执行 {ran} 个 patch，断点跳过 {skipped} 个。")
+
+    def _marker_version(self, p):
+        """断点标记的内容：补丁的 checkpoint_version，声明了开关（Patch.settings）的再带上开关的当前值，
+        开关一变（slots set --setting 或改 ports）重跑 patch-rootfs 时这个补丁就不再按断点跳过。
+        没声明开关的补丁标记内容与以前相同，已有断点照常生效。"""
+        version = str(getattr(p, "checkpoint_version", ""))
+        if not getattr(p, "settings", None):
+            return version
+        from .patch import setting_values
+        return version + "|settings=" + json.dumps(setting_values(p, self.ctx.t), sort_keys=True)
+
+    def _rootfs_settings(self):
+        """选中的 rootfs 补丁声明的开关及当前值（TrustCache 收的 cdhash 随这些开关变）。没有就是空。"""
+        from .patch import setting_values
+        values = {}
+        for p in self.sel.get("rootfs", []):
+            if getattr(p, "settings", None):
+                values.update(setting_values(p, self.ctx.t))
+        return values
 
     # ============================ build ==============================
     def build(self, parts_ready=False):
@@ -401,6 +420,11 @@ class Flow:
                "iBEC": dict(target=t["name"], bootargs=t["bootargs"], root_part=t.get("root_part"), ibec=ids("ibec")),
                "DT": dict(common, dt=ids("dt")), "KC": dict(common, kc=ids("kc")),
                "TC": dict(common, rootfs=ids("rootfs"))}
+        settings = self._rootfs_settings()
+        if settings:
+            # 开关决定层里装不装某些 Mach-O（温控、亮度代理…），TrustCache 要跟着重建；
+            # 没有开关的目标不加这个键，指纹与以前相同
+            raw["TC"]["settings"] = settings
         # 全部组件都用 -M IM4M 签名：ticket 换了（刷机后 extract-im4m）就得重签
         ticket = self._im4m_digest()
         return {name: hashlib.sha256(json.dumps(dict(value, im4m=ticket), sort_keys=True).encode()).hexdigest()[:16]

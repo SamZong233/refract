@@ -8,6 +8,7 @@ class Ipados(Patch):
     role = "overlay"
     feature = "macos"
     requires = ("rootfs.macos_userland",)
+    settings = {"disable_background_gpu_analysis": True}   # 同 impl/rootfs/ipados.py GPU_ANALYSIS_SETTING
     note = "iPadOS 15.8.8 的 A8X Metal 驱动/编译器、BlueTool、触摸屏插件，改成 macOS 平台、4K 重签"
 
     def replaces(self, ctx):

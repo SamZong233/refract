@@ -33,6 +33,81 @@ from .tools import run, wait_mode
 from .usbmux import LegacyUsbMuxd
 
 SEP_FIRMWARE = "/mnt1/usr/standalone/firmware/sep-firmware.img4"
+PREBOOT_MOUNT = "/mnt8"                          # 原机 Preboot 只读挂载点，同 donors._read_preboot
+# 没有绑定系统时暂存 SEP 固件的 ramdisk 内存盘挂载点（依次找第一个存在且空闲的）；
+# /mnt1、/mnt5–9 由安装、卷识别、Preboot、Hardware 占用，/mnt4 也是 llb 工具内存盘的位置
+SEP_RAM_MOUNTS = ("/mnt3", "/mnt4", "/mnt2")
+
+# ramdisk 上没有 logd / syslogd。SSHRD 的 restored_external 每来一个 SSH 连接就起一次 "/usr/local/bin/dropbear -i"
+# （写死在它的二进制里），dropbear 默认走 syslog：libsystem 依次查 com.apple.system.logger 与 com.apple.logd，
+# 查不到，launchd 就在控制台（-v）为每次查找打一行
+#   "failed lookup: name = com.apple.logd, flags = 0x9, requestor = dropbear[pid], error = 3: No such process"，
+# 安装、修补阶段每秒都有新连接，刷满屏幕。生成 ramdisk 时把这个路径换成包装脚本：真身改名，脚本带 -E
+# （日志写 stderr，不再调 syslog，也就不查这两个服务），stderr 丢进 /dev/null（-i 模式下 stdin/stdout 是连接本身，
+# 日志不能混进去；会话里命令的 stderr 走 dropbear 自己建的管道，不受影响）。快速通道的 dropbear 也走这个路径。
+# 代价：dropbear 自己的报错（主机密钥读不了、参数不对之类的 fatal）也一起丢了。所以：
+#   - 只有确认二进制支持 -E（帮助文字里有 DROPBEAR_E_MARK）才换包装；不支持就不换，ramdisk 照旧可用（只是刷屏）；
+#   - 包装里先确认真身可执行才带 -E、吞 stderr；不可执行时退回不带 -E、不重定向的 exec，让报错照常可见；
+#   - 要排查 SSH 连不上时，生成 ramdisk 前设 REFRACT_RAMDISK_QUIET=0（见 ramdisk_quiet()）：不换包装、
+#     快速通道也不加 -E，dropbear 的日志照旧走 syslog（控制台会刷 failed lookup，但报错不会丢）。
+DROPBEAR_PATH = "usr/local/bin/dropbear"
+DROPBEAR_REAL = "usr/local/bin/dropbear.refract"
+DROPBEAR_E_MARK = "Log to stderr"                        # dropbear 用法说明里 -E 那一行（svr-runopts.c）
+DROPBEAR_WRAPPER = ("#!/bin/sh",
+                    "# Refract: dropbear -E, stderr -> /dev/null (REFRACT_RAMDISK_QUIET=0 disables at build)",
+                    f'[ -x /{DROPBEAR_REAL} ] && exec /{DROPBEAR_REAL} -E "$@" 2>/dev/null',
+                    f'exec /{DROPBEAR_REAL} "$@"')
+QUIET_DROPBEAR_STAMP = "refract-quiet-dropbear"          # sshrd.sh 换成功后写进 sshramdisk/（随镜像搬到设备目录）
+# 只改 ssh.tar 这一支（Apple TV / T2 的 atvssh、t2ssh 不动）；Darwin 用 hdiutil 挂载后 gtar 解包，Linux 用 hfsplus
+SSHRD_UNTAR_DARWIN = re.compile(r'^([ \t]*)"\$oscheck"/gtar -x --no-overwrite-dir -f sshtars/ssh\.tar\.gz -C /tmp/SSHRD/[ \t]*$',
+                                re.M)
+SSHRD_UNTAR_LINUX = re.compile(r'^([ \t]*)"\$oscheck"/hfsplus work/ramdisk\.dmg untar sshtars/ssh\.tar > /dev/null[ \t]*$',
+                               re.M)
+
+
+def ramdisk_quiet():
+    """生成 ramdisk 时要不要换 dropbear 包装（默认要）。REFRACT_RAMDISK_QUIET=0 关掉：排查 SSH 问题时用，
+    dropbear 的报错照旧进 syslog / 控制台，不被 -E 加 /dev/null 吞掉。"""
+    return os.environ.get("REFRACT_RAMDISK_QUIET", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def quiet_dropbear(script):
+    """在 sshrd.sh 解包 ssh.tar 之后插入"换 dropbear 包装脚本"的步骤。返回 (新脚本, 插入了几处)。
+
+    sshrd.sh 整体在 set -e 下：判断都放在 if 条件里。先确认 dropbear 支持 -E（用法说明里有 DROPBEAR_E_MARK），
+    不支持就整段跳过。Darwin 一支写包装失败就把真身挪回原位（ramdisk 照常可用，只是控制台照旧刷屏），
+    不写标记；Linux 一支改名没成功（ls 里没有真身）同样不动。"""
+    wrapper = "printf '%s\\n' " + " ".join(shlex.quote(line) for line in DROPBEAR_WRAPPER)
+    stamp = f"echo {DROPBEAR_REAL} > sshramdisk/{QUIET_DROPBEAR_STAMP}"
+    mark = shlex.quote(DROPBEAR_E_MARK)
+
+    def darwin(m):
+        ind, path, real = m.group(1), f"/tmp/SSHRD/{DROPBEAR_PATH}", f"/tmp/SSHRD/{DROPBEAR_REAL}"
+        return (f"{m.group(0)}\n"
+                f"{ind}# Refract：dropbear 不走 syslog（core/ramdisk.py quiet_dropbear）\n"
+                f"{ind}if grep -q {mark} {path} && mv {path} {real}; then\n"
+                f"{ind}    if {wrapper} > {path} && chmod 755 {path}; then {stamp}; else rm -f {path}; mv {real} {path}; fi\n"
+                f"{ind}fi")
+
+    def linux(m):
+        ind, hfs = m.group(1), '"$oscheck"/hfsplus work/ramdisk.dmg'
+        return (f"{m.group(0)}\n"
+                f"{ind}# Refract：dropbear 不走 syslog（core/ramdisk.py quiet_dropbear）\n"
+                f"{ind}if tar -xOf sshtars/ssh.tar {DROPBEAR_PATH} 2>/dev/null | grep -q {mark}; then\n"
+                f"{ind}{wrapper} > work/refract-dropbear\n"
+                f"{ind}{hfs} mv {DROPBEAR_PATH} {DROPBEAR_REAL} > /dev/null || true\n"
+                f"{ind}if {hfs} ls {os.path.dirname(DROPBEAR_PATH)} | grep -q '{os.path.basename(DROPBEAR_REAL)}'; then\n"
+                f"{ind}    {hfs} add work/refract-dropbear {DROPBEAR_PATH} > /dev/null\n"
+                f"{ind}    {hfs} chmod 755 {DROPBEAR_PATH} > /dev/null\n"
+                f"{ind}    {stamp}\n"
+                f"{ind}else\n"
+                f"{ind}    {hfs} mv {DROPBEAR_REAL} {DROPBEAR_PATH} > /dev/null 2>&1 || true\n"
+                f"{ind}fi\n"
+                f"{ind}fi")
+
+    script, n_darwin = SSHRD_UNTAR_DARWIN.subn(darwin, script)
+    script, n_linux = SSHRD_UNTAR_LINUX.subn(linux, script)
+    return script, n_darwin + n_linux
 
 RAMDISK_SEND = ["iBSS", "iBEC", "ramdisk", "devicetree", "trustcache", "kernelcache"]
 
@@ -101,7 +176,17 @@ class Ramdisk:
             return [name for name in required
                     if not os.path.isfile(os.path.join(rd_dir, f"{name}.img4"))]
 
+        quiet_wanted = ramdisk_quiet()
         if not missing():
+            stamped = os.path.isfile(os.path.join(rd_dir, QUIET_DROPBEAR_STAMP))
+            if stamped and not quiet_wanted:
+                log.warn("设了 REFRACT_RAMDISK_QUIET=0，但现有 SSH ramdisk 镜像里 dropbear 已换成安静包装（报错进 /dev/null）。"
+                         f"要看到 dropbear 的报错，把 {rd_dir} 改名挪开，下次引导 ramdisk 时按原样重新生成")
+            if not stamped and quiet_wanted:
+                # 旧镜像照常用（重建要 DFU、要几分钟），只提示：控制台会继续刷 dropbear 的 failed lookup
+                log.warn("SSH ramdisk 镜像是旧版生成的（dropbear 走 syslog，-v 控制台会刷 \"failed lookup ... "
+                         f"requestor = dropbear\"）。不影响安装；想要安静的控制台，把 {rd_dir} 改名挪开，"
+                         "下次引导 ramdisk 时会重新生成")
             return
         sshrd = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "SSHRD_Script")
         script = os.path.join(sshrd, "sshrd.sh")
@@ -137,6 +222,14 @@ class Ramdisk:
                               lambda m: f"{m.group(1)}\ncd {shlex.quote(root)} && {shlex.quote(sys.executable)} -m "
                                         f"{kernel_patch} {shlex.quote(sshrd)}/work/kcache.patched; cd - >/dev/null",
                               contents, flags=re.M)
+        if quiet_wanted:
+            contents, quiet = quiet_dropbear(contents)
+        else:
+            quiet = True
+            log.log("REFRACT_RAMDISK_QUIET=0：不换 dropbear 包装，日志照旧走 syslog（-v 控制台会刷 failed lookup）")
+        if not quiet:
+            log.warn("sshrd.sh 里没找到解包 ssh.tar 的那一行（SSHRD 脚本改版？），ramdisk 的 dropbear 仍走 syslog，"
+                     "-v 控制台会刷 failed lookup")
         if contents != original:
             descriptor, script_to_run = tempfile.mkstemp(
                 prefix=".sshrd-refract-", suffix=".sh", dir=os.path.dirname(script))
@@ -546,7 +639,8 @@ class Ramdisk:
 
     def ensure_sep(self):
         """ramdisk 启动时 SEP 未加载，加密建卷和 systembag 都依赖它。
-        优先 s1 原机固件；其次 donor 快照；最后从 IPSW 个性化生成。"""
+        优先 s1 原机固件；没有绑定系统的设备会话其次用原机 Preboot（只读挂载，iOS 15 起固件在这里）；
+        再其次 donor 快照；最后从 IPSW 个性化生成。原机的卷只读挂载，从不读写挂载（R-19）。"""
         ping = "/usr/libexec/seputil --ping 2>&1"
         if b"ping failed" not in self.sh(ping, check=False).lower():
             return
@@ -574,6 +668,8 @@ class Ramdisk:
         local = None
         if self.sh(f'test -s "{SEP_FIRMWARE}" && echo yes', check=False).strip() == b"yes":
             self.sh(f'/usr/libexec/seputil --load "{SEP_FIRMWARE}"', check=False)
+        elif self._bound_system() is None and self._load_native_sep_from_preboot():
+            pass        # 没有绑定系统的设备会话：直接从只读挂载的原机 Preboot 加载，什么都不暂存（R-19）
         elif donor_firmware and os.path.isfile(donor_firmware):
             log.log("s1 上没有 SEP 固件，改用 donor 快照")
             local = donor_firmware
@@ -588,35 +684,167 @@ class Ramdisk:
         else:
             log.log("SEP ping 已响应: " + result.decode(errors="replace").strip())
 
+    def _bound_system(self):
+        """本次会话绑定的 System 分区号（系统记录或 --system 给出）；slots identify/delete/format 这类设备会话为 None。"""
+        slot = getattr(self.ctx, "slot", None) or {}
+        return slot.get("system") or self.ctx.t["mounts"]["system_b"]
+
+    def _native_slices(self):
+        """原机自带的卷（System、Data、Preboot 等，取自 devices/<设备>.py 的 slices），
+        除去本次绑定系统自己占用的分区（覆盖 s1s2 安装时 s1/s2 就是目标系统）。"""
+        own = set()
+        slot = getattr(self.ctx, "slot", None) or {}
+        for key in ("system", "data"):
+            if slot.get(key) is not None:
+                own.add(slot[key])
+        for key in ("system_b", "data_b"):
+            if self.ctx.t["mounts"].get(key) is not None:
+                own.add(self.ctx.t["mounts"][key])
+        native = set(self.ctx.t.get("slices", {}).values()) | {self.ctx.t["mounts"]["native"]}
+        return native - own
+
+    def _load_native_sep_from_preboot(self):
+        """iOS 15 起原机 SEP 固件在 Preboot 的 <boot-manifest-hash>/ 下，不在 System 卷（见 donors._preboot_dir）。
+        只读挂 Preboot 到 PREBOOT_MOUNT，seputil 直接读挂载点上的文件：不暂存、不写任何卷。
+        只在 /mnt1 上确认是原机系统（build 一致）时用，这时 Preboot 的 active 目录就是当前这次刷机个性化的固件。
+        返回是否已经交给 seputil 加载（加载结果由调用方 ping 判断）。"""
+        from . import donors
+        preboot = self.ctx.t.get("slices", {}).get("preboot")
+        if not preboot:
+            return False
+        if donors._native_build(self) != self.ctx.t["native"]["build"]:
+            return False
+        # 之前的运行被强杀时挂载点可能还挂着（同 donors._read_preboot）
+        self.sh(f"/sbin/umount {PREBOOT_MOUNT} 2>/dev/null", check=False)
+        try:
+            self.sh(f"mkdir -p {PREBOOT_MOUNT}; /sbin/mount_apfs -o ro /dev/disk0s1s{preboot} {PREBOOT_MOUNT}",
+                    check=False)
+            mounts = self.sh("/sbin/mount", check=False).decode(errors="replace").splitlines()
+            line = next((m for m in mounts if m.startswith(f"/dev/disk0s1s{preboot} on {PREBOOT_MOUNT} (")), "")
+            if not line or "read-only" not in line:
+                log.warn(f"原机 Preboot（s{preboot}）没能只读挂到 {PREBOOT_MOUNT}，不从这里加载 SEP 固件")
+                return False
+            try:
+                name = donors._preboot_dir(self, donors.SEP_FIRMWARE)
+            except donors.DonorError as exc:
+                log.warn(f"不从 Preboot 加载 SEP 固件：{exc}")
+                return False
+            if not name:
+                return False
+            path = f"{PREBOOT_MOUNT}/{name}/{donors.SEP_FIRMWARE}"
+            log.log(f"从原机 Preboot（s{preboot}，只读）加载 SEP 固件：{name}/{donors.SEP_FIRMWARE}")
+            self.sh(f'/usr/libexec/seputil --load "{path}"', check=False)
+            # 发出 --load 不等于加载成功（固件和这次的 ticket 对不上时 seputil 也照样返回）：
+            # 和 require_sep 一样以 ping 有没有应答为准，没应答就交给后面的 donor / IPSW 方案
+            if self._sep_responds():
+                return True
+            log.warn(f"从原机 Preboot 加载 SEP 固件后 SEP 仍无应答，改用下一个方案（donor 快照或 IPSW 个性化）")
+            return False
+        finally:
+            self.sh(f"/sbin/umount {PREBOOT_MOUNT}", check=False)
+
+    def _sep_responds(self, tries=6):
+        """SEP 有没有应答：seputil --ping 的退出码不可靠，看输出里有没有 `ping failed`（同 require_sep）；
+        刚加载完要几秒才起，最多试 tries 次、每次隔 1 秒。"""
+        for attempt in range(tries):
+            if attempt:
+                time.sleep(1)
+            if b"ping failed" not in self.sh("/usr/libexec/seputil --ping 2>&1", check=False).lower():
+                return True
+        return False
+
+    def _sep_stage_on_system(self, system):
+        """绑定了系统（install 等）：沿用原做法，暂存在已读写挂载的 /mnt6 或 /mnt7（不能是原机卷），
+        都没有就把本次的 System 卷临时读写挂到 /mnt6（建加密 Data 前它已建好）。返回 (目录, 收尾函数)。"""
+        protected = {f"/dev/disk0s1s{n} " for n in self._native_slices()}
+        mounts = self.sh("/sbin/mount", check=False).decode(errors="replace").splitlines()
+        for point in ("/mnt6", "/mnt7"):
+            line = next((m for m in mounts if f" on {point} (" in m), "")
+            if line and "read-only" not in line and not any(line.startswith(p) for p in protected):
+                return point, lambda: None
+        # 绑定的系统本身总被 _native_slices 排除在外（覆盖 s1s2 安装时 s1 就是目标系统，可以用），
+        # 这里只拦"绑定到了原机的非 System 卷"（Data、Preboot、Hardware 等）这种配置错误
+        slices = self.ctx.t.get("slices", {})
+        if system in {number for role, number in slices.items() if role != "system"}:
+            log.die(f"SEP 固件不能暂存到原机卷 s{system}（它不是 System 卷）")
+        self.mount(system, "/mnt6")
+        return "/mnt6", lambda: self.sh("/sbin/umount /mnt6", check=False)
+
+    def _sep_stage_in_ram(self, size):
+        """没有绑定系统的设备会话：在 ramdisk 内存里建一个临时 HFS 盘暂存固件（ramdisk 重启即消失），
+        不往设备上的任何 APFS 卷写。工具或空闲挂载点缺一样就停下（fail closed），绝不退回去借原机卷。
+        返回 (目录, 收尾函数)。"""
+        # 先确认三样工具都在（用绝对路径调用，所以按路径查可执行，不靠 PATH 里的 command -v）
+        missing = self.sh("for t in /usr/sbin/hdik /sbin/newfs_hfs /sbin/mount_hfs; do "
+                          "[ -x $t ] || echo $t; done; true", check=False).decode(errors="replace").split()
+        mounts = self.sh("/sbin/mount", check=False).decode(errors="replace")
+        point = None
+        for candidate in SEP_RAM_MOUNTS:
+            if f" on {candidate} (" in mounts:
+                continue
+            if self.sh(f"test -d {candidate} && echo yes", check=False).strip() == b"yes":
+                point = candidate
+                break
+        if missing or point is None:
+            reason = (f"ramdisk 上缺少 {' '.join(missing)}" if missing
+                      else f"{' / '.join(SEP_RAM_MOUNTS)} 都不存在或已被占用")
+            log.die("要加载的 SEP 固件需要先暂存到设备上，但这次会话没有绑定系统，"
+                    f"只能用 ramdisk 内存盘暂存，而{reason}。\n"
+                    "为了不改动原机 iPadOS 的卷，已停止（没有挂载或写入任何卷）。可以：\n"
+                    "  1. 确认原机 Preboot 上有 SEP 固件（iOS 15 起在 Preboot 的 <hash>/usr/standalone/firmware/）；\n"
+                    "  2. 或者带上 --system <编号> 在该系统自己的 System 卷上暂存。")
+        # 512 字节扇区：两倍固件大小再留 2 MB 给 HFS 元数据，最少 4 MB
+        sectors = max(8192, -(-size * 2 // 512) + 4096)
+        created = self.sh(f'd=$(/usr/sbin/hdik -nomount ram://{sectors} | grep -o "/dev/disk[0-9]*" | head -1); '
+                          f'case "$d" in /dev/disk0|"") exit 1 ;; esac; echo "$d"; '
+                          f'/sbin/newfs_hfs "$d" >/dev/null && /sbin/mount_hfs "$d" {point}',
+                          check=False).decode(errors="replace").split()
+        disk = next((word for word in created if re.fullmatch(r"/dev/disk[1-9][0-9]*", word)), None)
+        mounts = self.sh("/sbin/mount", check=False).decode(errors="replace").splitlines()
+        line = next((m for m in mounts if f" on {point} (" in m), "")
+        if (not line.startswith("/dev/disk") or line.startswith("/dev/disk0")
+                or "read-only" in line):
+            if line and not line.startswith("/dev/disk0"):
+                self.sh(f"/sbin/umount {point}", check=False)
+            self._detach_ram_disk(disk)
+            log.die(f"在 {point} 建 ramdisk 内存盘失败（挂载表：{line or '没有'}）；"
+                    "为了不改动原机 iPadOS 的卷，已停止，没有写入任何卷")
+
+        def release():
+            self.sh(f"/sbin/umount {point}", check=False)
+            self._detach_ram_disk(disk)
+        return point, release
+
+    def _detach_ram_disk(self, disk):
+        """卸下 hdik 建的内存盘。SSHRD ramdisk 只有 hdik（只管挂上），没有 hdiutil / diskutil：
+        有其中一个就用它 detach；都没有就留着——只占几 MB 内存，ramdisk 重启即释放，
+        ensure_sep 每次 ramdisk 启动最多走到这里一次（SEP 有应答后不再进来）。只认 disk1 及以上，绝不碰 disk0。"""
+        if not disk or not re.fullmatch(r"/dev/disk[1-9][0-9]*", disk):
+            return
+        out = self.sh(f'if [ -x /usr/sbin/hdiutil ]; then /usr/sbin/hdiutil detach -force {disk} >/dev/null 2>&1 && echo detached; '
+                      f'elif [ -x /usr/sbin/diskutil ]; then /usr/sbin/diskutil eject {disk} >/dev/null 2>&1 && echo detached; '
+                      f'fi; true', check=False)
+        if b"detached" not in out:
+            log.log(f"内存盘 {disk} 已卸载，但 ramdisk 上没有能 detach 的工具，留到 ramdisk 重启时释放（只占几 MB 内存）")
+
     def _load_sep_from(self, local):
-        """ramdisk 的根（含 /tmp）只读，快照里的固件要先放到一个可写的 APFS 卷上才能加载：
-        已读写挂载的 /mnt6 或 /mnt7；都没有就把本次的 System 卷临时挂到 /mnt6（建加密 Data 前它已建好）。"""
+        """ramdisk 的根（含 /tmp）只读，主机上的固件（donor 快照或 IPSW 个性化）要先放到可写的地方才能加载。
+        绑定了系统时暂存在它自己的 System 卷（或已读写挂载的 /mnt6、/mnt7）；没有绑定系统的设备会话
+        （slots identify/delete/format）暂存在 ramdisk 内存盘里。原机的卷（s1 等）一律不读写挂载（R-19）。"""
         if not os.path.isfile(local):
             log.die(f"donor 快照里没有 SEP 固件: {local}")
-        mounts = self.sh("/sbin/mount", check=False).decode(errors="replace").splitlines()
-        writable = next((point for point in ("/mnt6", "/mnt7")
-                         if any(f" on {point} (" in line and "read-only" not in line for line in mounts)), None)
-        mounted_here = remount_ro = False
-        if writable is None:
-            slot = getattr(self.ctx, "slot", None) or {}
-            system = slot.get("system") or self.ctx.t["mounts"]["system_b"]
-            if system is not None:
-                self.mount(system, "/mnt6")
-                writable, mounted_here = "/mnt6", True
-            else:
-                # 没有指定系统（slots identify 等设备会话）：借 s1 暂存，ensure_sep 已把它只读挂在 /mnt1
-                self.sh("/sbin/mount -u -w /mnt1")
-                writable, remount_ro = "/mnt1", True
-        staged = f"{writable}/.refract-sep-firmware.img4"
+        system = self._bound_system()
+        if system is not None:
+            directory, release = self._sep_stage_on_system(system)
+        else:
+            directory, release = self._sep_stage_in_ram(os.path.getsize(local))
+        staged = f"{directory}/.refract-sep-firmware.img4"
         try:
             self._deploy_file(local, staged)
             self.sh(f'/usr/libexec/seputil --load "{staged}"', check=False)
         finally:
             self.sh(f'rm -f "{staged}"', check=False)
-            if mounted_here:
-                self.sh("/sbin/umount /mnt6", check=False)
-            if remount_ro:
-                self.sh("/sbin/mount -u -r /mnt1", check=False)
+            release()
 
     # ---- tar 落盘 ----
     def deploy_tar_bytes(self, tar_bytes, dest_mnt):
@@ -712,9 +940,13 @@ class Ramdisk:
             time.sleep(0.5)
         if self._bulk_alive():
             return True
-        # 设备端 dropbear 自行转入后台，主机密钥用 ramdisk 自带的。
-        self.sh(f"/usr/local/bin/dropbear -p {self.bulk_port} -W {self.BULK_WINDOW} "
-                "-r /private/etc/dropbear/dropbear_rsa_host_key", check=False)
+        # 设备端 dropbear 自行转入后台，主机密钥用 ramdisk 自带的。-E 加上标准输入输出全接 /dev/null：
+        # 每个连接 fork 出的子进程不调 syslog（ramdisk 没有 logd，launchd 会为每次查找在控制台刷一行，见 DROPBEAR_PATH），
+        # 日志也不留在这条 SSH 会话的管道上。旧镜像里这个路径是 dropbear 本身，新镜像是包装脚本（再加一次 -E 无妨）
+        # REFRACT_RAMDISK_QUIET=0 时不加 -E（日志照旧走 syslog，方便排查）
+        quiet = "-E " if ramdisk_quiet() else ""
+        self.sh(f"/usr/local/bin/dropbear {quiet}-p {self.bulk_port} -W {self.BULK_WINDOW} "
+                "-r /private/etc/dropbear/dropbear_rsa_host_key </dev/null >/dev/null 2>&1", check=False)
         for _ in range(10):
             if self._bulk_alive():
                 log.log(f"快速通道已就绪（dropbear -W {self.BULK_WINDOW // 1024}KB，端口 {self.bulk_port}）")

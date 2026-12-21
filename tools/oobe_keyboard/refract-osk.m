@@ -2,7 +2,7 @@
 //   refract-osk --login    LaunchAgent（LoginWindow 会话）：登录窗口（含 Language Chooser）键盘一直显示，输密码用；
 //                          点收起键后留一个浮动圆按钮，点它再弹出
 //   refract-osk --desktop  LaunchAgent（Aqua 会话）：设置助理期间同上（一直显示）；设置完成后的桌面上由菜单栏的
-//                          键盘按钮开关（登录时恢复上次注销/关机时的开关状态），菜单栏按钮用不了时换成浮动圆按钮；
+//                          键盘按钮和常驻的浮动圆按钮开关（登录时恢复上次注销/关机时的开关状态；偏好见 osk_launcher.m）；
 //                          锁屏时键盘抬到锁屏界面上方
 //   refract-osk --grant    LaunchDaemon（root）：每次开机在系统 TCC 库给本程序授权 PostEvent/Accessibility（按本程序的
 //                          签名要求）；设置完成前守着控制台用户，设置助理换到 _mbsetupuser 会话时 kickstart 那边的 agent
@@ -305,8 +305,10 @@ static const char *const kRegionNotes[OSKRegionCount] = {"com.refract.osk.region
 static NSRect gRegionFrame[OSKRegionCount];
 static uint64_t gRegionPublished[OSKRegionCount];   // 本进程最后写进去的值
 static int gRegionToken[OSKRegionCount] = {-1, -1};
+#define ROTATION_QUIET 1.0              // 秒：转屏收尾（遮罩淡出、各应用重新布局）还要这么久，OSKRotationSettling 仍算在转
 static uint64_t gRotationState;
 static BOOL gRotationBusy, gSessionInactive, gRegionsStopped;
+static CFAbsoluteTime gRotationSettledAt;   // 最近一次"转屏中"清掉的时刻
 
 // 转屏 90°/270° 后插件马上按新方向映射，NSScreen 却要等屏幕参数变化通知才换宽高：对不上时先不发
 static BOOL screenMatchesRotation(NSRect screen) {
@@ -377,17 +379,24 @@ void OSKRegionsClear(void) {
     for (int i = 0; i < OSKRegionCount; i++) clearRegionIfMine(i);
 }
 
+BOOL OSKRotationSettling(void) {
+    return gRotationBusy || CFAbsoluteTimeGetCurrent() - gRotationSettledAt < ROTATION_QUIET;
+}
+
 static void rotationChanged(int token) {
     uint64_t state = 0;
     if (notify_get_state(token, &state) != NOTIFY_STATUS_OK) return;
+    BOOL wasBusy = gRotationBusy;
     gRotationState = state;
     gRotationBusy = (state & ROTATION_VALID) && (state & ROTATION_BUSY);
+    if (wasBusy && !gRotationBusy) gRotationSettledAt = CFAbsoluteTimeGetCurrent();
     if (gRotationBusy) {
         uint64_t busyState = state;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(ROTATION_BUSY_TIMEOUT * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             if (!gRotationBusy || gRotationState != busyState) return;      // 已经清了，或者又来了新的一次
             gRotationBusy = NO;
+            gRotationSettledAt = CFAbsoluteTimeGetCurrent();
             OSKRegionsRefresh(NO);
         });
     }
@@ -481,7 +490,9 @@ void OSKRegionsStart(void) {
 // 键盘在触摸插件那里的区域：显示中就是最终停靠的位置（动画途中也按终点算，手指落在正滑上来的键盘上照样按住），
 // 收起时一开始就清掉
 - (void)publishRegion {
-    OSKSetRegion(OSKRegionKeyboard, _shown ? [self frameWithLift:_lift] : NSZeroRect);
+    NSRect frame = _shown ? [self frameWithLift:_lift] : NSZeroRect;
+    OSKSetRegion(OSKRegionKeyboard, frame);
+    _launcher.keyboardFrame = frame;    // 浮动按钮让到键盘上方（收起时回到原位）
 }
 
 - (void)animateTo:(NSRect)frame duration:(NSTimeInterval)duration then:(void (^)(void))done {
@@ -500,13 +511,14 @@ void OSKRegionsStart(void) {
         return;
     }
     _shown = shown;
-    _launcher.keyboardShown = shown;
     // 记下桌面上用户自己选的状态；锁屏时的强制显示和登录窗口、设置助理阶段不算
     if (!_kiosk && !_locked) [OSKDefaults() setBool:shown forKey:@"KeyboardVisible"];
     NSRect target = [self frameWithLift:_lift], below = target;
     below.origin.y = NSMinY(_screen) - NSHeight(target);
     animated = animated && OSKAnimationsEnabled() && !NSIsEmptyRect(_screen);
+    // 先告诉启动按钮键盘停在哪（浮动按钮若要出现，一出来就在键盘上方），再改显示状态
     [self publishRegion];
+    _launcher.keyboardShown = shown;
     if (shown) {
         if (!_panel.isVisible) [_panel setFrame:animated ? below : target display:NO];
         [_board prepare];

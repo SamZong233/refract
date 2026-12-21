@@ -398,6 +398,43 @@ def set_config(state, system_id, config):
     return new
 
 
+def set_settings(state, system_id, changes):
+    """改系统记录里的开关覆盖（config["settings"]）。changes：{键: 值}，值为 None 表示去掉覆盖（回到端口默认值）。
+    键的合法性由调用方（slots_cli，按补丁声明）检查。有变化时启动包记为过期；已装的系统另记
+    settings_pending_rootfs：设备上的文件要等 patch-rootfs 重跑后才变（只改记录不碰设备）。"""
+    record = get_system(state, system_id)
+    current = dict(record["config"].get("settings") or {})
+    merged = dict(current)
+    for key, value in changes.items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    if merged == current:
+        return state
+    new = _copy(state)
+    config = new["systems"][system_id]["config"]
+    if merged:
+        config["settings"] = merged
+    else:
+        config.pop("settings", None)
+    if new["systems"][system_id].get("boot"):
+        new["systems"][system_id]["boot"]["stale"] = True
+    if record["installed"]:
+        new["systems"][system_id]["settings_pending_rootfs"] = True
+    return new
+
+
+def clear_settings_pending(state, system_id):
+    """patch-rootfs 按当前开关重跑完：去掉 settings_pending_rootfs。"""
+    record = get_system(state, system_id)
+    if not record.get("settings_pending_rootfs"):
+        return state
+    new = _copy(state)
+    new["systems"][system_id].pop("settings_pending_rootfs", None)
+    return new
+
+
 def remove_system(state, system_id):
     """删掉系统记录（设备上的卷已删除，或还没装）。它占过的分区内容一并去掉。"""
     record = get_system(state, system_id)

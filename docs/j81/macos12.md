@@ -23,7 +23,7 @@ iPad Air 2（J81 / A8X）上的 macOS 12.6（21G115），系统装在独立的 `
 | 睡眠与唤醒 | 睡眠后按电源键从内存唤醒，已实测 1 分钟与 5 分钟两轮 |
 | 电池 | 健康状态与最大容量正常显示；充电提示音可用 |
 | Apple ID | 可登录，两步验证页面是 WebKit，需要网络通畅（网络差时会卡到 30 秒超时） |
-| 屏幕键盘 | `refract-osk`：仿 iPad 布局，系统输入法（如拼音）可用；登录窗口、设置助理常驻显示，锁屏时显示在锁屏界面上方；桌面上由菜单栏的键盘按钮开关（菜单栏用不了时换成可拖动的浮动圆按钮），登录时恢复上次的开关状态；默认让菜单栏常显（全屏 App 里也显示） |
+| 屏幕键盘 | `refract-osk`：仿 iPad 布局，系统输入法（如拼音）可用；登录窗口、设置助理常驻显示，锁屏时显示在锁屏界面上方；桌面上由菜单栏的键盘按钮和常驻的可拖动浮动圆按钮开关（键盘弹出时圆按钮让到键盘上方；`defaults write com.refract.osk LauncherMode auto` 恢复成"菜单栏用不了时才出圆按钮"，`ButtonWhileKeyboardShown -bool NO` 让圆按钮在键盘弹出时收起），登录时恢复上次的开关状态；默认让菜单栏常显（全屏 App 里也显示） |
 | 磁盘 | "关于本机 → 储存空间"显示内置磁盘图标 |
 | JIT | WebKit 的 JIT 可用，PAC 指令由内核陷入模拟 |
 | iPad 激活栈 | iPadOS 的 `mobileactivationd` 与 `fairplayd.A2` 改名并列装在系统卷，向 Albert 完成真激活，状态 `Activated`（见"iPad 激活栈"） |
@@ -145,22 +145,111 @@ iPad Air 2（J81 / A8X）上的 macOS 12.6（21G115），系统装在独立的 `
   上机核对：`launchctl print system/com.apple.WindowServer | grep -i jetsam`（应为 `jetsam priority = 19` 和 `jetsam memory limit (active, soft) = 1536 MB`，没有 `hard`）、`launchctl print gui/501/com.refract.osk | grep -i jetsam`、`launchctl print system/com.apple.watchdogd | grep -i jetsam`；被杀的记录看 `log show --last 1h --predicate 'eventMessage CONTAINS "memorystatus"'`。
 - **交换文件**（`vm_compressor=4` + `com.refract.swapfile-prefix`）：iOS 内核默认把交换文件建在 `/private/var/vm`（Data 卷），开机任务等 VM 卷挂上后把 `vm.swapfileprefix` 改成 `/System/Volumes/VM/swapfile`。VM 卷 2 分钟内没挂上就以非零退出，launchd 60 秒后重跑，直到设成功；本次开机还没用过交换（`vm.swapusage` 的 total 为 0）时顺手清掉上次残留的 swapfile。结果写统一日志和 `/private/var/log/refract-swap.log`。
   上机核对：`sysctl vm.swapfileprefix vm.swapusage`、`ls -l /System/Volumes/VM`、`log show --last boot --predicate 'senderImagePath CONTAINS "logger" AND eventMessage CONTAINS "swapfileprefix"'`。交换文件每个 1 GB，数量由内核限制；16 GB 机型要留意剩余空间（`df -h /System/Volumes/VM`），APFS 容器满了内核不再建新的交换文件，接着就是 jetsam 杀进程。
-- **后台分析**：只关了照片/媒体分析（mediaanalysisd、photoanalysisd，GPU 卡死风险，见 `ipados.py` 的 `disable_background_gpu_analysis`）；Spotlight、Siri 建议、pmset 默认值不动。
+- **后台分析**：照片/媒体分析（mediaanalysisd、photoanalysisd）因 GPU 卡死风险关闭，见 `ipados.py` 的 `disable_background_gpu_analysis`；Spotlight 内容索引、Siri 建议等按用户选择精简，见下文“精简后台服务与外观默认值”；pmset 默认值不动。
 - **Hardware 卷**：`com.refract.hardware-volume` 改为常驻的 `refract-hwvol`，阻塞在 kqueue 的文件系统挂载/卸载事件上，diskarbitrationd 卸掉 Hardware 卷就重挂；不再每 3 秒跑一次 `mount | grep`。上机核对：`mount | grep Hardware`、`log show --predicate 'subsystem == "com.refract.hwvol"'`。
 
 ## 转屏与触摸
 
-自动旋转默认只在两个横屏方向之间切换，竖着拿时保持当前横屏方向；转屏时整屏先淡入黑色（180 ms），在黑屏下由 SkyLight 重配置显示器，等新角度发布（重配置结束后 0.25 s，屏幕键盘与各应用已重新布局）再淡出（250 ms），视频等内容在黑色下照常播放。开始变黑时就发布"转屏中"，变暗期间的点按会被丢弃；整个黑屏阶段最长 2.4 s，到期无论 SkyLight 是否完成都会恢复画面。锁屏界面上遮罩放进锁屏层级的空间，放不进去时直接切换。"减少动态效果"打开时淡入淡出缩短到 80/120 ms。
+自动旋转默认只在两个横屏方向之间切换，竖着拿时保持当前横屏方向；转屏时整屏先淡入黑色（180 ms），在黑屏下由 SkyLight 重配置显示器，等新角度发布（重配置结束后 0.25 s，屏幕键盘与各应用已重新布局）再淡出（250 ms），视频等内容在黑色下照常播放。开始变黑时就发布"转屏中"，变暗期间的点按会被丢弃；整个黑屏阶段最长 2.4 s，到期无论 SkyLight 是否完成都会恢复画面。锁屏界面上遮罩放进锁屏层级的空间，放不进去时直接切换。"减少动态效果"打开时淡入淡出缩短到 80/120 ms；系统 1 分钟平均负载超过 CPU 核数的 2 倍时缩短到 100/140 ms。淡入淡出由 Core Animation 驱动（动黑色图层的不透明度），不依赖 `refract-rotate` 主线程逐帧推进；遮罩窗口不声明为不透明，不会让下面的窗口变成"被遮挡"。
 
 偏好在 `com.refract.rotate` 域（用户域优先；全局用 `sudo defaults write /Library/Preferences/com.refract.rotate …`）：`AllowPortrait`（默认 NO，设为 YES 后四个方向都转）、`FadeEnabled`（默认 YES）、`FadeOutMs`（默认 180，0–400）、`FadeInMs`（默认 250，0–1000）。数值要用 `-int` 写入，无效值按默认值处理。改完执行 `notifyutil -p com.refract.rotate.config` 立即生效；`FadeEnabled` 从 NO 改为 YES 需要重启代理（`launchctl kickstart -k gui/$UID/com.refract.rotate`）。
 
 触摸（WindowServer 里的 `touch_plugin.c`）：单指移动超过 `TapSlop`（10 pt）才开始拖动，否则松手是左键单击；按住不动 0.7 s 后松手是右键；双指滚动带惯性，双指轻点是右键；捏合发原生缩放手势（`PinchEnabled`、`PinchThreshold`、`PinchAxis`）。计时一律用 HID 事件自带的时间戳，系统卡顿不会把点按变成拖动。参数与校准在 `/Library/Preferences/com.refract.touch.plist`（须 root 所有、不可被他人写），改完 `notifyutil -p com.refract.touch.config`；`Debug` 设为 YES 时每个触点记一行日志，便于调参。
 
+触摸方向以 WindowServer 自己的 Core Animation 显示方向为准（`CAWindowServerDisplay` 的 `orientation`），插件在自己的后台队列里读，读到的值同时发布给 `refract-rotate`（`com.refract.display-rotation.actual`）。这些 CA 方法没有文档说明可以跨线程调用，插件做了这些防护：显示器列表（`displays`）只在"安静期"枚举，也就是 `refract-rotate` 没有置"转屏中"、插件启动和代理上一次发布都已过去 1 s 以上，枚举时先复制一份再遍历；枚举到的显示对象 retain 住缓存起来，转屏中和刚发布过时只读这个对象的方向，不碰列表。读取没有改到 WindowServer 主队列上做，因为没有核实过它的主线程总会处理主队列。代理发布同一角度、又没有置"转屏中"时（代理重启、兜底核对、唤醒后角度没变），插件不再当作转屏，进行中的拖动、滚动不会被打断。
+
+如果怀疑 WindowServer 崩溃与读方向有关，在 plist 里把 `UseWindowServerOrientation` 设为 NO（默认 YES），再执行 `notifyutil -p com.refract.touch.config`。之后插件不再调用任何 CA 方法，触摸改用 `refract-rotate` 发布的角度（代理自己退回 `CGDisplayRotation`），不用重新构建。缺点是新会话按用户显示偏好重配置时，`CGDisplayRotation` 偶尔会读错（见 `rotate.c` 开头的说明）。核对：`log show --last 5m --predicate 'subsystem == "com.refract.touch"' | grep -E 'WindowServer 屏幕方向|UseWindowServerOrientation'`。
+
+插件用到的 `IOHIDEvent*` 函数都是私有导出，全部在载入时用 dlsym 解析，不做强导入。核心函数缺了任何一个，插件就不做代理，直接交出原生插件；可选的（阶段、事件标志）缺了只关掉对应功能，并记一行日志。
+
+### 窗口按钮触摸放大
+
+窗口左上角的关闭、最小化、缩放三个按钮直径只有十几 pt，手指很难点准。`rootfs.winbuttons`（`impl/rootfs/winbuttons.{m,py}`，端口配置 `window_button_targets`，默认开）装一个 LaunchAgent `com.refract.winbuttons`（`/usr/libexec/refract-winbuttons`，只在 Aqua 会话），用辅助功能 API 取**前台应用焦点窗口**这三个按钮的外接矩形，经 Darwin 通知 `com.refract.winbuttons` 发给触摸插件，插件把落在附近的点按吸到按钮上。按钮外观不变。吸附范围是按钮外接框向四周各外扩 `SnapRadius`（默认 8 pt，量到框的边），框下方更远处的工具栏、标签页不受影响。框在手指落下前必须已经 0.1 s 没变过，刚切换前台应用、刚移动窗口时这一下照原样点，不吸附。
+
+- 发布格式同屏幕键盘区域：64 位状态 `x<<48 | y<<32 | 宽<<16 | 高`，主屏上的归一化坐标 × 65535，左上角原点、界面当前方向；0 表示没有。AX 坐标本来就是以主屏左上角为原点、y 向下的点坐标，换成 AppKit 坐标后用与 `refract-osk` 相同的打包和外扩取整。
+- 发 0 的情况：窗口没有这些按钮（无边框窗口）、全屏、已最小化、外接矩形大于 200 × 60 pt、前台是本项目自己的进程（`/usr/libexec/refract-*`）、转屏中（`com.refract.display-rotation` 的位 17）及转屏后屏幕尺寸还没跟上、锁屏、本会话不在控制台（快速用户切换），以及退出时。
+- 事件驱动，空闲时不唤醒：前台应用切换、焦点窗口/主窗口变化、窗口移动/缩放/最小化/关闭、屏幕重配置、转屏、锁屏/解锁时才更新。拖动窗口时 50 ms 内的通知合并成一次，只取窗口位置、把按钮矩形平移过去。
+- 授权：需要辅助功能权限。程序在 TrustCache 里，签名带 `com.apple.private.tcc.allow = [kTCCServiceAccessibility]`，预期不弹窗、不出现在"辅助功能"列表里也能用（**未上机验证**）。没有授权时日志里有一条"没有辅助功能授权"，只发 0；这时可以在系统偏好设置 → 安全性与隐私 → 隐私 → 辅助功能里加入 `/usr/libexec/refract-winbuttons`（文件选择框里按 ⌘⇧G 输入路径），授权变化后代理自己会重新检查。
+- 关闭：`defaults write com.refract.winbuttons Enabled -bool NO`，然后 `notifyutil -p com.refract.winbuttons.config`，代理清掉位置并退出；恢复：`defaults delete com.refract.winbuttons Enabled` 后 `launchctl kickstart gui/$UID/com.refract.winbuttons`。全部用户都关：用 `sudo defaults write /Library/Preferences/com.refract.winbuttons …`。不装这个代理：端口配置 `"window_button_targets": False`，重建后重装 rootfs 补丁。
+
+上机核对（没上机前以下均为预期）：
+
+```sh
+launchctl print gui/$UID/com.refract.winbuttons | grep -E 'state|pid'
+log show --last 10m --predicate 'subsystem == "com.refract.winbuttons"'   # 应有"已启动，辅助功能已授权"
+notifyutil -g com.refract.winbuttons      # 前台是 Finder 窗口时应为非 0；切到桌面（没有窗口）后为 0
+notifyutil -w com.refract.winbuttons      # 拖动窗口时持续打印；松手后停止，空闲时不再打印
+```
+
+把值拆回四个数核对位置：`v=$(notifyutil -g com.refract.winbuttons | awk '{print $NF}'); for s in 48 32 16 0; do echo $(( (v >> s) & 65535 )); done`，每个数 ÷ 65535 × 屏幕点数（"关于本机 → 显示器"的分辨率，横向乘宽、纵向乘高）应约等于三个按钮在屏幕上的左、上、宽、高。
+
+## 摄像头
+
+分层仿 Mac 的 H13：DAL 插件 `AppleH6CameraInterface.plugin`（`camera_plugin.c`，跑在用摄像头的 App 里）经 XPC 找守护进程 `appleh6camerad`（`appleh6camerad.m`，借用服务名 `com.apple.appleh13camerad`），守护进程加载 iOS 15 的 `H6ISP.mediacapture`，帧以 IOSurface 发给插件。实现与构建见 `impl/rootfs/camera.py`。
+
+- **方向**：后置传感器与前置差 180°。守护进程读 `refract-rotate` 发布的 `com.refract.display-rotation`（低 16 位是 DT 风格角度 `(360-R)%360`，与触摸插件同一换算；代理还没发布时读 DT `/chosen display-rotation`），只认两个横屏：R=90（Home 键在左，开机默认）时只转后置，R=270（Home 键在右）时只转前置；竖屏（`AllowPortrait`）沿用上一个横屏的判断，不做 90° 旋转。转屏后下一帧就按新方向出。画面不做镜像：Photo Booth、FaceTime 的预览镜像由 App 自己做，录下来的文件保持不镜像。上机发现两颗方向整体反了时：`sudo defaults write /Library/Preferences/com.refract.camera RotationInvert -bool YES`，下次从停止状态开流时生效。
+- **默认格式**：插件默认选不超过 1920×1080 的最大格式（同尺寸优先最高帧率不低于 30 里最低的那档），更大的格式仍可在 App 里选。要转 180° 的那颗每帧都在 CPU 上转（vImage），格式越大越费电。
+- **两颗不能同时开**（A8X 的 ISP 限制）：后开的优先。被停的那颗的 App 画面冻住（插件收到 `paused`），后开的那颗没人用了，守护进程按被停那颗最后一次的格式和帧率重新开流（`resumed`），冻住的画面自动恢复；恢复失败时插件把流标成停止（`stopped`）。
+- **多个 App 同时用同一颗**：格式由先开的 App 定。另一个 App 要求不同格式时，开流返回 `kCMIODevicePermissionsError`（`!hog`），不会在别人录像时改分辨率；格式相同则共享画面。帧率是整颗摄像头共用的，最后一次设置生效（按格式自身的范围夹取，上限 120）。
+- **限流**：每个 App 最多 2 帧没有回执，App 卡住时守护进程对它丢帧（也不再为它做旋转），XPC 队列不会无限堆积。
+- **空闲退出**：没有任何 App 连着（插件的 XPC 连接全部断开）、没有任何流、也没有任何订阅，持续 30 秒，守护进程才退出，下次有 App 访问时由 launchd 拉起（要重新初始化 ISP，第一次打开摄像头会慢一点）。有 App 开着（哪怕没开流）守护进程就一直在。插件收到连接中断后自动重连；守护进程崩溃时插件把正在运行的流重新开起来。插件初始化时守护进程不可达，会在 1、2、4…128 秒后重试。
+- **调用超时**：插件发给守护进程的每个同步请求（列设备、开流、停流、改帧率）最多等 10 秒（冷启动要拉起守护进程、建 ISP 设备，所以不是 5 秒）；超时按失败返回给 App（开流失败、设备暂时不可用），App 不会卡死在 CoreMediaIO 的调用里。超时后守护进程才回的回复直接丢掉。
+- **使用中信号**：任一摄像头开流/停流时发 Darwin 通知 `com.refract.camera.on` / `com.refract.camera.off`，并把 `com.refract.camera.inuse` 的状态设为 1/0。目前没有界面指示（绿灯）；`notifyutil -g com.refract.camera.inuse` 可查。守护进程异常退出时状态可能停在 1，下次启动时清零。
+- **访问控制**：连接时核对 euid（root 或当前控制台用户）、App 沙盒的 `device-camera`、hardened runtime 的 `com.apple.security.device.camera`；每次开流再核对一次控制台用户（快速切换用户后原用户的 App 开不了）。TCC 授权仍由 App 侧的 CoreMediaIO/AVFoundation 做，守护进程不重复查。
+
+上机核对：
+
+```sh
+log stream --predicate 'process == "appleh6camerad" OR subsystem == "com.apple.cmio.DAL.AppleH6CameraInterface"'
+notifyutil -g com.refract.camera.inuse          # 开着摄像头时 1
+notifyutil -g com.refract.display-rotation      # 状态（十进制）除以 65536 的余数：270 = R=90，90 = R=270
+```
+
+## 扬声器安全
+
+iPadOS 用功放回采的电压/电流做扬声器保护（调音 EQ、限幅、振膜行程与温度模型）；macOS 下这套保护**不运行**，macOS 的音频驱动只能开环工作。为降低损坏喇叭的风险，`audio_controls.c` 把扬声器增益上限从出厂表值 0x16 压到 **0x10**（约 −6 dB，功率约 1/4），开机时也先把增益表压到上限。功放驱动往往比音频设备晚注册，所以压表在几个时机都会尝试，以先找到功放的那次为准（只降不升，重复执行无副作用）：设备初始化、发布或重发布控件与流，以及 HAL 给扬声器设任何控件时（coreaudiod 发现设备后会先恢复存档的音量和静音，早于应用播放）。其中最后一处若真的改了表，会立即重写功放寄存器。这几处都不能严格保证早于功放第一次上电，严格的保证需要在功放写增益的函数上另加挂钩点，目前还没有做（**未上机验证**。增益表在内核里，用户态看不到；上机时可以这样核对：开机后先不动音量，第一次外放的响度不应明显大于把音量滑块拉满时的响度）。外放时避免长时间满音量播放重低音；要大声听请用耳机（耳机走 Codec，不受影响）。真正的保护守护进程（类似 Asahi 的 speakersafetyd）排在下一轮。
+
+## Home 键与电源键
+
+按键链路：内核里的 AppleM68Buttons 驱动设备树 `/buttons`，把电源键（`hold`）报成 HID 消费类页 0x0C/0x30（Power），Home 键（`menu`）报成 0x0C/0x40（Menu），音量键报成 0x0C/0xE9、0xEA。macOS 的 HID 事件系统（WindowServer）能收到这些事件，但 macOS 不处理 Menu，按 Power 也不会睡眠。`rootfs.hardware_buttons` 装了 LaunchAgent `com.refract.homed`（`/usr/libexec/refract-homed`），LoginWindow 会话和 Aqua 会话里各跑一个。它只监听这两个键，不拦截事件，所以按键唤醒和 Touch ID 解锁照常工作。两个会话里只有占着控制台的那个会动作。没有按键时它不占 CPU：不轮询，也不开定时器。
+
+- **Home 键**：只在桌面上起作用，条件是已登录、没锁屏、没开屏保、设置助理已完成、屏幕亮着。单击显示桌面，再按一次恢复窗口；松开后要等 0.3 秒确认不是双击才动作。双击打开调度中心。按住 0.6 秒打开启动台，到时间就动作，不用松手。在登录窗口、锁屏界面、设置助理里，或者屏幕熄灭时，按 Home 只会唤醒屏幕，和以前一样。
+- **电源键**：短按（松手时不到 1 秒）先锁屏再睡眠。在登录窗口、锁屏界面和设置助理里短按会直接睡眠。按住 2 秒弹出"重新启动/睡眠/关机"对话框，从不直接关机。按住 1–2 秒之间松手不做任何事。屏幕熄灭或系统睡眠时按电源键只唤醒；唤醒后 1.5 秒内的按键也不算。macOS 自己对这一下有反应时（已经开始睡眠），代理不再重复。Home 和电源键一起按时两个都不处理。
+- **关机或重新启动后**，必须从 Mac 重新连线引导一次才能回到 macOS（iPad 单独开机进的是 iPadOS）。睡眠依赖 NVRAM 一条的修复（`hk_nvram_perm` 防止 common 分区被写满，否则睡眠时 `capturing sleep ART` panic）。
+- 授权：二进制在信任缓存里，签名带 `com.apple.private.hid.client.event-monitor`，以及 `com.apple.private.tcc.allow` = 输入监控（ListenEvent）、PostEvent（后备快捷键用）、AppleEvents（给 loginwindow 发关机对话框和睡眠），不会弹窗。
+- 偏好每次按下时读取，改完立即生效。写入方式：`defaults write <域> <键> <值>`；全局设置用 `sudo defaults write /Library/Preferences/<域> …`。时长要用 `-float` 写入，无效值按默认值处理并记日志：
+
+  | 域 | 键（默认值） |
+  | --- | --- |
+  | `com.refract.homebutton` | `Enabled`（YES）、`SingleAction`（`showdesktop`）、`DoubleAction`（`missioncontrol`）、`LongAction`（`launchpad`）、`DoubleWindow`（0.3，0.15–1.0）、`LongPress`（0.6，0.3–3.0）、`Debug`（NO，设为 YES 时每次按键记一条日志）。动作可选 `showdesktop`、`missioncontrol`、`appwindows`、`launchpad`、`none`；`DoubleAction` 设为 `none` 时单击松手立即动作 |
+  | `com.refract.powerbutton` | `Enabled`（YES）、`ShortAction`（`sleep`，可选 `sleep`、`lock`、`none`）、`LongAction`（`dialog`，可选 `dialog`、`none`）、`LongPress`（2.0，1.0–10.0）、`ShortMax`（1.0，0.2–`LongPress`） |
+
+- 端口配置里写 `"hardware_buttons": False` 可以不装（重装 rootfs 时删掉旧代理）。
+- 上机核对：
+
+```sh
+/usr/libexec/refract-homed --list            # 带 * 的一行是 AppleM68Buttons，应能在 HID 事件系统里找到
+defaults write com.refract.homebutton Debug -bool YES
+log stream --predicate 'subsystem == "com.refract.homed"'   # 按 Home 应记"页 0xc 用途 0x40"，电源键记"用途 0x30"
+launchctl print gui/$UID/com.refract.homed | grep -E 'state|pid'
+```
+
 ## 温控
 
 - 现状：macOS 12 的 thermalmonitord 只有 Mac 机型的模型（"no thermal model for device"），J81 上没有持续温控；兜底只有 SoC 自己的 dietempctl（设备树 `loop-release-temp` 80 ℃）和 tempsensor 的 `alarm-temp` 100 ℃。长时间高负载会一直跑满，直到硬件保护。
 - 电量计插件要的 `OSThermalNotificationCurrentLevel`（`gasgauge_compat.c`）不再恒报 Normal：先读 iOS 的 `com.apple.system.thermalstatus`，没人写时按 macOS 的 `com.apple.system.thermalpressurelevel` 换算，都没人写时仍是 Normal。上机核对：`notifyutil -g com.apple.system.thermalpressurelevel`（空闲时应为 0）。
-- 实验性（默认关）：端口配置 `"ios_thermalmonitord": True` 时，`rootfs.ios_thermal` 把 iPadOS 15.8.8 自带 J81 温控模型的 thermalmonitord 整个搬来顶替 macOS 版（模型与标定都在 Apple 的二进制里）。构建时逐条检查它的依赖在 macOS 上是否存在，缺就不装。没上机验证：它直接控制 CPU/GPU 性能上限和背光上限，读不到传感器时可能保守降频。上机核对：`launchctl print system/com.apple.thermalmonitord`、`log show --last 10m --predicate 'process == "thermalmonitord"'`、`hidutil list --matching '{"PrimaryUsagePage":0xff00,"PrimaryUsage":5}'`（温度传感器）。
+- **j81 已开启，从没上机验证**（用户 2026-12-22 决定；补丁本身默认关）：`ports/j81.py` 写了 `"ios_thermalmonitord": True`，`rootfs.ios_thermal` 把 iPadOS 15.8.8 自带 J81 温控模型的 thermalmonitord 整个搬来顶替 macOS 版（模型与标定都在 Apple 的二进制里）。构建时逐条检查它的依赖在 macOS 上是否存在，缺就不装（构建日志里有"ios_thermalmonitord：macOS 缺 …"，这时设备上仍是 macOS 版）。风险：它直接控制 CPU/GPU 性能上限和背光上限，读不到传感器时可能保守降频。
+- **开机后要看的**：
+  ```sh
+  pgrep -l thermalmonitord                                            # 应有一个常驻进程
+  log show --last 10m --predicate 'process == "thermalmonitord"' | tail -n 30   # 不应有 dyld 报错、反复退出
+  launchctl print system/com.apple.thermalmonitord | grep -E 'state|runs|last exit'
+  pmset -g therm                                                       # 平时：No thermal warning level，CPU_Speed_Limit 100
+  log stream --predicate 'process == "thermalmonitord"'                # 跑一会儿高负载，看压力等级与降频决定
+  hidutil list --matching '{"PrimaryUsagePage":0xff00,"PrimaryUsage":5}'   # 温度传感器
+  ```
+  要关掉的症状：不热时也明显变慢、`CPU_Speed_Limit` 长期低于 100、亮度被压低拉不上去、thermalmonitord 反复崩溃重启；或者反过来，长时间高负载后机身烫手却从不降频（模型在 macOS 上没起作用）。
+- **关掉**：`ports/j81.py` 改成 `"ios_thermalmonitord": False`，或只改这个系统的记录：`refract.py slots set <编号> --setting ios_thermalmonitord=false`（flash.sh 的开关菜单也能改）；然后 `sudo refract.py patch-rootfs --system <编号>`、`sudo refract.py build --system <编号>`（TrustCache 跟着变）再启动。设备上换回 macOS 原版的 thermalmonitord 与 launchd 配置，不用重装、不清数据。
 
 ## 亮度、环境光、夜览
 
@@ -169,6 +258,72 @@ iPad Air 2（J81 / A8X）上的 macOS 12.6（21G115），系统装在独立的 `
 - 自动亮度：上机日志里 WindowServer 的 `commitBrightness` 带 `ambient`/`filtered ambient` 读数，system_profiler 显示"Automatically Adjust Brightness: Yes"，CoreBrightness 自己的自动亮度可能已经在工作，**未确认**（要看环境光变化时 ambient 是否跟着变）。核对：`log stream --predicate 'process == "WindowServer" AND eventMessage CONTAINS "commitBrightness"'`，遮住/照亮屏幕上方的传感器。
 - 后备的自动亮度（默认关，端口配置 `"auto_brightness": True` 或 `defaults write … Auto -bool YES`）：同一个代理按环境光（HID 0xff00/4，1 秒一笔，事件驱动）调滑块；对数照度上指数平滑（变亮 3 秒、变暗 5 秒）、±15% 迟滞，曲线 `0.15 + 0.25·log10(lux+1)` 加用户偏移（拖滑块时自动记下：只记 2 秒内有过输入、且不是代理自己设的、不是唤醒或变暗后系统恢复的变化），夹在 [下限, 1]；系统或显示器睡眠时不收环境光事件，唤醒后重新取样。CoreBrightness 的自动亮度开着时它让路；没有环境光传感器时只做下限。日志：`log show --predicate 'subsystem == "com.refract.autobrightness"'`。
 - 夜览（Night Shift）：未验证。CoreBrightness 的 `CBBlueLightClient` 要求显示器支持，系统偏好设置"显示器"里有没有"夜览"标签页就是结论。
+
+## 精简后台服务与外观默认值
+
+`rootfs.trim`（`impl/rootfs/trim.py`）。每组一个端口配置开关，写在 `ports/j81.py` 的 macos12 项里，j81 全部开启（用户 2026-12-22 选定）；代码里没写的开关按关处理。每个系统还可以在记录里单独覆盖（见下文"开关"）。
+
+| 开关 | 停掉 / 改掉什么 | 保留什么 |
+| --- | --- | --- |
+| `trim_software_update` | `/Library/Preferences/com.apple.SoftwareUpdate` 的 `AutomaticCheckEnabled`、`AutomaticDownload`、`AutomaticallyInstallMacOSUpdates`、`CriticalUpdateInstall`、`ConfigDataInstall` 设为 false；`com.apple.commerce` 的 `AutoUpdate` 设为 false；停 `com.apple.SoftwareUpdateNotificationManager`（更新通知与角标） | `softwareupdated` 不停，App Store、"软件更新"面板和手动 `softwareupdate -l` 照常可用。本移植只支持 21G115，自动装上新版本就起不来。代价：XProtect、MRT 等安全数据也不再自动更新 |
+| `trim_find_my` | 停 `com.apple.icloud.findmydeviced`、`com.apple.icloud.findmydeviced.findmydevice-user-agent`、`com.apple.findmymacd`、`com.apple.findmymacmessenger` | `fmfd`（共享位置，信息 App 也用）、`searchpartyd`/`searchpartyuseragent`（物品）不停。"查找我的 Mac"本来就开不了（`fmm-*` 被 NVRAM 钩子拦了） |
+| `trim_classroom_screentime` | 停 `com.apple.studentd`（课堂）、`com.apple.ScreenTimeAgent`、`com.apple.UsageTrackingAgent` | |
+| `trim_tips_gamecenter` | 停 `com.apple.tipsd`、`com.apple.gamed` | `gamecontrollerd`/`gamecontrolleragentd` 不停（蓝牙手柄要用） |
+| `trim_spotlight_content` | Spotlight 隐私排除里加 `/Users` 和 `/System/Volumes/Data/Users`（改 `/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist` 的 `Exclusions`），用户目录里的文件不再提取内容、也搜不到 | App、系统设置、`/Applications`、`/System` 照常索引和搜索。没改 mdimporter（改系统包要破签名，也会连带影响 App 元数据） |
+| `trim_siri_suggestions` | 停 `com.apple.Siri.agent`、`siriknowledged`、`siriinferenced`、`suggestd`、`reversetemplated`、`knowledge-agent`、`proactiveeventtrackerd`、`parsec-fbf`（`duetexpertd` 在 21G115 上没有程序文件，找不到就跳过）；新用户首次登录时写 `com.apple.assistant.support` 的 `Assistant Enabled`=false、`com.apple.Siri` 的 `StatusMenuVisible`=false | `assistantd`/`assistant_service` 不停：听写要用（没有实体键盘时的另一种输入），Siri 关着时它们只按需启动。`biomed`/`BiomeAgent`、`siriactionsd`（快捷指令）、`parsecd`（Spotlight、Safari 联想）、`proactived` 不停 |
+| `trim_analytics_submission` | `/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist` 的 `AutoSubmit`、`ThirdPartyDataSubmit` 设为 false | ReportCrash、`analyticsd`、`SubmitDiagInfo` 与本地日志照旧；只是不上传 |
+| `visual_defaults` | 每个用户（uid ≥ 501）首次登录时播种一次：墙纸设为静态纯色图（构建时按顺序在 `/System/Library/Desktop Pictures/Solid Colors/` 里找 `Space Gray Pro.png`、`Space Gray.png`、`Stone.png`、`Black.png`，都没有就取第一张 png/jpg） | 只做一次，之后用户可以在系统偏好设置里改回，不会再被改 |
+| `reduce_transparency` | 默认**关**。开时首次登录播种 `com.apple.universalaccess reduceTransparency`=true（去掉 Dock、菜单栏、侧边栏的毛玻璃，省 GPU） | 只做一次 |
+
+做法：
+
+- **launchd 任务**：按 Label 精确匹配（凭 macOS 12 的经验，未离线核对），或按程序路径（已在 21G115 用户态里核对存在）匹配、且 Label 在本组允许列表里（本组列出的 Label 或它的 `Label.` 子项）——共用同一个程序、Label 不认识的任务不停，构建日志里每条匹配和每条被拒的都有一行；在 `System/Library/Launch{Daemons,Agents}` 里找；开着时层里放加了 `Disabled=true` 的副本，关掉时放系统盘上的原版，安装时覆盖回原样（同 `disable_background_gpu_analysis`）。一条都没找到的只在构建日志里提示，不报错。`Disabled` 只是默认值，可以临时 `sudo launchctl enable system/<Label>`（代理用 `gui/501/<Label>`）。
+- **系统级偏好与 Spotlight 排除**：在 Data 卷上，装系统时写不进去，由开机任务 `com.refract.trim`（`/usr/libexec/refract-trim`，root，开关在构建时写进脚本）做。开着的组每次开机都核对，不对就改回；第一次改之前把原值记在 `/private/var/db/refract-trim/`，组关掉后下次开机按记录恢复并删记录——只在当前值仍是 trim 写的值时恢复，用户在那之后自己改过的保留不动。Spotlight：首次开机 mds 还没建索引库时最多等 10 分钟，没有就等下次开机；改配置时先冻住 mds，改完直接结束它，再由 launchd 拉起来读新配置（不给它写回旧配置的机会）。脚本无论怎么退出（出错、被杀）都会给 mds 补一个 SIGCONT，不会让 Spotlight 一直冻着。一次开机里试 2 次都没留住，就记下 `/private/var/db/refract-trim/spotlight.failed`，7 天内开机不再去冻、杀 mds（到期或删掉这个文件再试）。日志在 `/private/var/log/refract-trim.log` 和统一日志（`refract-trim`）。
+- **用户默认值**：LaunchAgent `com.refract.firstlogin-defaults`（`/usr/libexec/refract-firstlogin-defaults`）。先等本用户的设置助理结束（最多 15 分钟），面板里的选择不会盖掉这里的默认值；做完在用户域 `com.refract.firstlogin` 记一笔。墙纸用 JXA 调 `NSWorkspace setDesktopImageURL`，不走 Apple 事件，不会弹"控制 System Events"的授权。某项失败时 2 分钟后重试，同一项失败 5 次就放弃。`visual_defaults` 和 `trim_siri_suggestions` 都关时不装这个代理（重装时删掉旧的）。已有用户下次登录时也会播种一次。
+
+关掉某项：把对应开关改成 `False`（或 `slots set <编号> --setting <开关>=false`），重建后重跑 patch-rootfs。launchd 配置立即换回原版（重启后生效）；系统级偏好和 Spotlight 排除在下次开机按记录恢复。用户级的默认值只播种一次，关掉开关不会撤回，用户自己改即可；要让某个用户重新播种：`defaults delete com.refract.firstlogin`。
+
+设置助理与已知影响（都没上机验证）：
+
+- launchd 的 `Disabled` 在装系统时就写进了系统卷，首次开机的设置助理里这些服务已经停着。没有改成"设置完成后再 `launchctl disable`"：那要在开机任务里按每个用户写 launchd 覆盖表（代理在 `gui/<uid>` 域），没法离线验证，出错的后果（设置助理里卡住）比现在更难排查。所以**设置助理里**：
+  - "Siri"选"以后/不启用"，"屏幕使用时间"选"以后设置"；选了启用也不会崩，只是服务停着不起作用；首次登录代理会在设置助理结束后把 Siri 设回关；
+  - "Apple ID"建议选"以后设置"，进了桌面再到系统偏好设置里登录。要在设置助理里就登录 Apple ID 的，先在开关菜单里把 `trim_find_my` 关掉（登录流程会去开"查找我的 Mac"，`findmydeviced` 停着时可能报错或停在那一页；未上机验证）。
+  - 设置助理卡在某一页超过几分钟：长按电源键 2 秒出关机对话框重启（refract-homed），重启要连线引导；回到 Mac 上把对应的开关关掉，重跑 patch-rootfs + build 再启动。
+- 登录 iCloud 时，"查找我的 Mac"会开不了或报错（本来就开不了），登录本身应不受影响；Game Center 会登录失败，游戏里的 Game Center 功能不可用。
+- 系统偏好设置的"屏幕使用时间""课堂"面板可能空白或打不开；"软件更新"面板仍能手动检查。
+- `com.apple.universalaccess` 在 Mac 内核上受 TCC 保护；这里的内核是 iOS 的，预计能写，写不进时日志里有"写不进 com.apple.universalaccess"，可以在系统偏好设置的辅助功能里手动打开。减少透明度在首次登录时写入，下次登录才完全生效。
+- 本项目自己的组件（kbtoken、`refract-osk` 的解锁通知、激活栈、apsd 身份）都不依赖这些服务。
+
+上机核对（root，ssh 登录 macOS 后）：
+
+```sh
+launchctl print-disabled system | head; launchctl print system/com.apple.icloud.findmydeviced 2>&1 | head -3
+launchctl print gui/501/com.apple.suggestd 2>&1 | head -3        # 应提示找不到服务或已禁用
+plutil -p /System/Library/LaunchAgents/com.apple.tipsd.plist | grep Disabled
+defaults read /Library/Preferences/com.apple.SoftwareUpdate; defaults read /Library/Preferences/com.apple.commerce AutoUpdate
+defaults read "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory"
+/usr/libexec/PlistBuddy -c "Print :Exclusions" /System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist
+ls /private/var/db/refract-trim; tail -20 /private/var/log/refract-trim.log
+log show --last boot --predicate 'eventMessage CONTAINS "refract-trim" OR eventMessage CONTAINS "refract-firstlogin"'
+sudo -u "$(stat -f %Su /dev/console)" defaults read com.refract.firstlogin   # 用户级播种结果
+mdfind -name Safari | head -3     # App 仍能搜到
+```
+
+## 开关（端口默认值与每个系统的覆盖）
+
+上面各节的开关（`trim_*`、`disable_background_gpu_analysis`、`visual_defaults`、`reduce_transparency`、`ios_thermalmonitord`、`brightness_floor`、`auto_brightness`、`hardware_buttons`、`window_button_targets`）的默认值写在 `ports/j81.py`；每个系统的记录还可以单独覆盖（`volumes.json` 里系统的 `config.settings`），构建、patch-rootfs 时合到目标清单上（`core/target.apply_settings`）。能改哪些键由补丁声明（各补丁叶子的 `settings`，`core/patch.declared_settings`），拼错或类型不对（开关只认 true/false）直接报错。
+
+```sh
+.venv/bin/python refract.py --device j81 slots settings macos12-1            # 列出能改的开关：端口默认值 → 实际值，* 为覆盖
+.venv/bin/python refract.py --device j81 slots set macos12-1 --setting trim_find_my=false --setting visual_defaults=true
+.venv/bin/python refract.py --device j81 slots set macos12-1 --setting trim_find_my=   # 去掉覆盖，回到端口默认值
+```
+
+改了开关以后：
+
+- 还没装的系统：照常 install 即可。
+- 已装的系统：记录标上"待 patch-rootfs"（`settings_pending_rootfs`），启动包标为过期。设备上的文件要重跑 `sudo refract.py patch-rootfs --system <编号>`（只重跑声明了开关、且开关值变了的补丁：rootfs 补丁的断点里带着开关值）再 `build`（TrustCache 的指纹也带着开关值）才生效，**不用重装、不清数据**。`flash.sh` 的开关菜单在已装好时会自动走这条路。
+- 只改记录不跑 patch-rootfs 就直接 `build`/`boot`：refract 会警告。启动包按新开关重建 TrustCache，系统卷上的文件却还是旧的：开关不生效，关掉的程序（如温控、按键代理）还在盘上却不在 TrustCache 里、起不来。所以一定先 patch-rootfs。
 
 ## 构建
 
@@ -198,6 +353,8 @@ amfi_get_out_of_my_way=1 cs_enforcement_disable=1 max_task_pmem=1024 IOUSBDevice
 - 设备记录里存了自定义值（`slots set --bootargs`、GUI）时，自定义值整体替换默认值，但 `bootargs_required` 里的必需项（`amfi_get_out_of_my_way=1`、`cs_enforcement_disable=1`、`IOUSBDeviceController-configuration=standardBringup`、`kernelmanagerd=1`、`ipc_control_port_options=0`、`vm_compressor=4`）缺了会自动补上，日志里会打出补了什么。自定义值里同一个键写了别的值（如 `vm_compressor=2`）时按用户的值，只打警告。
 - 默认值改了以后，没存自定义值的系统下次 `build` 自动用新值；存了的要自己用 `slots set --bootargs` 改（必需项不用写）。
 - 上机核对：`sysctl kern.bootargs`。
+
+SSH ramdisk（安装、删除系统时用）：生成镜像时 dropbear 换成包装脚本（`-E`，日志写 stderr 再丢进 `/dev/null`），`-v` 控制台不再每秒刷 `failed lookup … requestor = dropbear`；只有确认 dropbear 支持 `-E` 才换。代价是 dropbear 自己的报错也看不到：SSH 连不上要排查时，把 `state/j81/sshramdisk` 改名挪开，设 `REFRACT_RAMDISK_QUIET=0` 再引导一次 ramdisk（按原样重新生成，日志照旧走 syslog/控制台）。
 
 ## 补丁要点
 

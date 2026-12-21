@@ -93,6 +93,8 @@ TABLE = {
     ("Daemon", "com.apple.oscard"): ACCESSORY,           # 加速度计（自动旋转）
     ("Daemon", "com.refract.rotate"): ACCESSORY,
     ("Daemon", "com.refract.autobrightness"): ACCESSORY,
+    ("Daemon", "com.refract.homed"): ACCESSORY,         # Home 键 / 电源键（homed.py）
+    ("Daemon", "com.refract.winbuttons"): ACCESSORY,    # 窗口按钮触摸放大（winbuttons.py）
     ("App", "com.apple.Dock.agent"): SHELL,
     ("App", "com.apple.SystemUIServer.agent"): SHELL,
     ("App", "com.apple.controlcenter"): SHELL,

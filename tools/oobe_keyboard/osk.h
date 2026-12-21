@@ -28,6 +28,8 @@ void OSKSetRegion(OSKRegion region, NSRect frame);
 void OSKRegionsStart(void);         // 主程序启动时调一次：跟踪转屏状态、会话切换
 void OSKRegionsRefresh(BOOL force); // 屏幕参数变了：按当前屏幕重算；force 时不管缓存，重写一遍通知状态
 void OSKRegionsClear(void);         // 退出：把仍是本进程写的区域清成 0
+BOOL OSKRotationSettling(void);     // 正在转屏（com.refract.display-rotation 位 17），或刚转完不到 1 秒：屏幕与各窗口还在变，
+                                    // 遮挡、可见区这类判断先别下结论
 
 // ---- 绘图 ----
 typedef NS_ENUM(int, OSKIcon) {
@@ -71,10 +73,11 @@ OSKGlyph *OSKIconGlyph(OSKIcon icon, CGFloat height, CGColorRef color, CGFloat s
 - (void)releaseKeys;    // 退出前：已经发了 keyDown 的键补发 keyUp（不改上档等状态）
 @end
 
-// ---- 启动按钮：菜单栏按钮，用不了时换成浮动圆按钮 ----
+// ---- 启动按钮：菜单栏按钮 + 浮动圆按钮（桌面上默认两个都在，见 osk_launcher.m 的 LauncherMode）----
 @interface OSKLauncher : NSObject
 - (instancetype)initWithMenuBar:(BOOL)menuBar action:(void (^)(void))action;
 @property (nonatomic) BOOL keyboardShown;
+@property (nonatomic) NSRect keyboardFrame;     // 键盘停靠的位置（AppKit 全局坐标，收起时 NSZeroRect）：浮动按钮避开它
 @property (nonatomic) BOOL locked;      // 锁屏时菜单栏不可用，只能用浮动按钮
 @property (copy) void (^onShowWhileLocked)(NSWindow *window);   // 锁屏时浮动按钮显示出来后调（抬到锁屏空间）
 - (void)screenChanged;

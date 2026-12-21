@@ -1,8 +1,15 @@
 // 自动旋转代理（LaunchAgent，在 LoginWindow 与 Aqua 会话里都运行）：
-// 1) 启动时、显示器配置变更时、唤醒后，读取 SkyLight 当前真实旋转角度（CGDisplayRotation）并写进 Darwin 通知
-//    com.refract.display-rotation 的状态，保证重启恢复持久化旋转、登录窗口、系统偏好设置手动转屏后，
-//    触摸插件（touch_plugin.c）始终与画面方向一致。
+// 1) 启动时、显示器配置变更时、唤醒后，读取屏幕真实旋转角度并写进 Darwin 通知 com.refract.display-rotation 的状态
+//    （"转屏中"标志 + 代数；触摸插件 touch_plugin.c 换算坐标用的角度以 WindowServer 自己的为准，见那边的"方向"）。
+//    真实角度优先取触摸插件在 WindowServer 里读到、发布在 com.refract.display-rotation.actual 的值；读不到时才用
+//    CGDisplayRotation——它读的是本会话的显示状态记录，上机见过新会话做"按用户显示偏好重配置"时报 R=0、画面
+//    实际仍是 R=90，一直错到下一次真正的重配置（触摸因此偏 90°）。只有 CGDisplayRotation 可用时，启动发布前
+//    要隔 STARTUP_CONFIRM 读两次一致（期间没有重配置）。
+//    只有控制台会话的代理发布（快速切换用户、设置助理与新用户会话并存时，后台会话不发布，不会互相改写），
+//    例外是清掉自己发布过的"转屏中"。
 // 2) 读 Oscar 加速度计，判定界面方向，用 SkyLight 转屏。
+// 3) 把控制台用户的"自然滚动"偏好（com.apple.swipescrolldirection）发布成 com.refract.touch.scrolldirection
+//    （1 开，2 关），触摸插件据此让滚动始终是内容跟着手指走。
 // R = SkyLight 内部角度：0 竖屏 Home 在下，90 横屏 Home 在左（开机默认），180 竖屏倒置，270 横屏 Home 在右。
 // SkyLight 的对外角度 = (R - 90) mod 360（native_rotation.py 把横屏当 0°），因此 R = (CGDisplayRotation + 90) mod 360。
 // 加速度计约定同 iOS：读数是设备坐标里"向下"的方向，x 右、y 上、z 出屏；上机实测四个姿势与下面的判定一致。
@@ -76,6 +83,11 @@ static void (*register_matching)(ClientRef, ServiceAdded, void *, void *);
 #define NOTE "com.refract.display-rotation"
 #define STATE_VALID (1ULL << 16)
 #define STATE_BUSY (1ULL << 17)
+#define ACTUAL_NOTE "com.refract.display-rotation.actual"   // 触摸插件发布：低 9 位 = R，位 16 = 有效
+#define ACTUAL_VALID (1ULL << 16)
+#define SCROLLDIR_NOTE "com.refract.touch.scrolldirection"  // 本代理发布：1 自然滚动开，2 关
+#define STARTUP_CONFIRM 1.0     // 秒：只能用 CGDisplayRotation 时，启动发布前两次读数的间隔（期间不能有重配置）
+#define STARTUP_MAX 8.0         // 秒：启动确认最长等这么久，到期按当时的读数发布
 enum { ACCEL = 13, REPORT_INTERVAL_US = 50000 };
 #define LOWPASS_TAU 0.15        // 秒：重力向量低通时间常数
 #define FLAT_MIN 0.5            // g：面内分量低于（倾斜不到 30°）当平放，保持当前方向
@@ -105,8 +117,11 @@ enum { ACCEL = 13, REPORT_INTERVAL_US = 50000 };
 static os_log_t logger;
 #define LOG(...) os_log(logger, __VA_ARGS__)
 static int (*set_rotation)(uint32_t display, int rotation);
-static int token = -1;
+static int token = -1, actual_token = -1, scrolldir_token = -1;
 static int current = -1;                // 已发布的 R
+static bool started;                    // 启动后已按确认过的角度发布过（之前不转屏、不发布"转屏中"）
+static int confirm_sample = -1;         // 启动确认：上一次的 CGDisplayRotation 读数（-1 = 重新开始）
+static CFAbsoluteTime startup_deadline;
 static int rotating_to = -1;            // 正在转向的 R（等重配置收尾时核对）
 static bool busy;
 static uint32_t generation;
@@ -175,9 +190,51 @@ static void load_prefs(bool report) {
 }
 static bool landscape(int r) { return r == 90 || r == 270; }
 
-static int read_display_r(void) {
+static int read_cg_r(void) {
     int reported = ((int)llround(CGDisplayRotation(CGMainDisplayID())) % 360 + 360) % 360;
     return ((reported + 45) / 90 * 90 + 90) % 360;      // 只认 90° 的整数倍
+}
+// 触摸插件在 WindowServer 里读到的实际方向（转屏中它每 0.1 秒重读，重配置结束 + RECONFIG_SETTLE 时已是新值）
+static bool read_actual_r(int *r) {
+    uint64_t state = 0;
+    if (actual_token < 0 || notify_get_state(actual_token, &state) != NOTIFY_STATUS_OK || !(state & ACTUAL_VALID)) return false;
+    int value = (int)(state & 0x1FF);
+    if (value >= 360 || value % 90) return false;
+    *r = value;
+    return true;
+}
+static int read_display_r(void) {
+    int r;
+    return read_actual_r(&r) ? r : read_cg_r();
+}
+
+// 快速切换用户、设置助理与新用户会话并存时各有一份代理：只让控制台会话的转屏、发布
+static bool on_console(void) {
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session) return true;
+    CFTypeRef value = CFDictionaryGetValue(session, kCGSessionOnConsoleKey);
+    bool on = !value || CFGetTypeID(value) != CFBooleanGetTypeID() || CFBooleanGetValue(value);
+    CFRelease(session);
+    return on;
+}
+
+// 控制台用户的"自然滚动"偏好 → com.refract.touch.scrolldirection。和 notifyd 里现有的值比，不和本进程上次发的比：
+// 切换用户后另一个会话可能已经改写过
+static void publish_scroll_direction(void) {
+    if (scrolldir_token < 0 || !on_console()) return;
+    CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+    Boolean valid = false;
+    Boolean natural = CFPreferencesGetAppBooleanValue(CFSTR("com.apple.swipescrolldirection"), kCFPreferencesAnyApplication,
+                                                      &valid);
+    uint64_t state = !valid || natural ? 1 : 2, old = 0;     // 没设过 = 系统默认（开）
+    if (notify_get_state(scrolldir_token, &old) == NOTIFY_STATUS_OK && old == state) return;
+    if (notify_set_state(scrolldir_token, state) == NOTIFY_STATUS_OK) notify_post(SCROLLDIR_NOTE);
+    LOG("自然滚动：%{public}s", state == 1 ? "开" : "关");
+}
+static void on_scroll_direction(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object,
+                                CFDictionaryRef info) {
+    (void)center, (void)observer, (void)name, (void)object, (void)info;
+    publish_scroll_direction();
 }
 static void publish(int r, bool b) {
     // 触摸插件只在"未转屏→转屏中"时记超时起点：本代理也从这一刻起算 TRANSITION_DEADLINE（加不加遮罩、
@@ -200,10 +257,40 @@ static void arm_settle(double delay) {
 }
 static void brighten(void);
 
+// 启动（或启动确认期间又有重配置）：只在控制台会话、且角度可信时发布第一次。触摸插件发布的实际方向直接可信；
+// 只有 CGDisplayRotation 时，隔 STARTUP_CONFIRM 两次读数一致（期间重配置会把 confirm_sample 清掉重来）才发布，
+// 到 STARTUP_MAX 还不稳就按当时读数发布。不在控制台：不发布，等会话切到前台时的重配置回调或 30 秒核对再来
+static void startup_check(void) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!on_console()) {
+        if (now < startup_deadline) arm_settle(STARTUP_CONFIRM);
+        return;
+    }
+    int r;
+    const char *source = "WindowServer";
+    if (!read_actual_r(&r)) {
+        source = "CGDisplayRotation";
+        r = read_cg_r();
+        if (r != confirm_sample && now < startup_deadline) {
+            confirm_sample = r;
+            arm_settle(STARTUP_CONFIRM);
+            return;
+        }
+    }
+    started = true;
+    publish(r, false);                                  // 也清掉上个实例遗留的"转屏中"
+    LOG("启动 R=%d（对外 %d，来源 %{public}s）", r, (r + 270) % 360, source);
+    publish_scroll_direction();
+}
+
 // 收尾：按屏幕真实角度发布，清掉"转屏中"；遮罩同时淡出（新角度发布时屏幕键盘等已按新屏幕布局完；
 // 重配置回调没来、到了期限，或变黑途中被别处的重配置打断，也走这里）
 static void on_settle(CFRunLoopTimerRef timer, void *info) {
     (void)timer, (void)info;
+    if (!started) {
+        startup_check();
+        return;
+    }
     int r = read_display_r();
     if (rotating_to >= 0 && r != rotating_to) {
         // SkyLight 还没转过去（慢的时候超过 BUSY_DEADLINE）：期限内保持"转屏中"和黑屏，等重配置结束回调；
@@ -218,14 +305,23 @@ static void on_settle(CFRunLoopTimerRef timer, void *info) {
     }
     rotating_to = -1;
     if (busy || r != current) {
-        publish(r, false);
-        LOG("发布 R=%d（对外 %d）", r, (r + 270) % 360);
+        if (busy || on_console()) {                     // 自己置的"转屏中"总要清；否则只有控制台会话发布
+            publish(r, false);
+            LOG("发布 R=%d（对外 %d）", r, (r + 270) % 360);
+        } else {
+            current = r;                                // 后台会话：只记下，不改写控制台会话发布的状态
+        }
     }
     if (transition_busy()) brighten();
 }
 static void on_safety(CFRunLoopTimerRef timer, void *info) {
     (void)timer, (void)info;
     load_prefs(false);
+    if (!started) {
+        startup_check();
+        return;
+    }
+    publish_scroll_direction();                         // 兜底：偏好改了但分布式通知没收到，或会话刚切到前台
     if (!busy && read_display_r() != current) {
         LOG("兜底核对发现屏幕角度变了，补发布");
         on_settle(NULL, NULL);
@@ -234,21 +330,18 @@ static void on_safety(CFRunLoopTimerRef timer, void *info) {
 static void on_reconfig(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *user) {
     (void)user;
     if (display != CGMainDisplayID()) return;
-    if (flags & kCGDisplayBeginConfigurationFlag) {     // 先让插件停手，角度不变
-        if (!busy) publish(current >= 0 ? current : read_display_r(), true);
+    if (!started) {                                     // 启动确认期间：读数作废，重配置停下来后重新确认
+        confirm_sample = -1;
+        startup_deadline = CFAbsoluteTimeGetCurrent() + STARTUP_MAX;
+        arm_settle(STARTUP_CONFIRM);
+        return;
+    }
+    if (flags & kCGDisplayBeginConfigurationFlag) {     // 先让插件停手，角度不变；后台会话不发布
+        if (!busy && on_console()) publish(current >= 0 ? current : read_display_r(), true);
         arm_settle(BUSY_DEADLINE);
     } else {
         arm_settle(RECONFIG_SETTLE);                    // 过渡中：遮罩保持全黑，到发布新角度时再淡出
     }
-}
-
-static bool on_console(void) {                          // 快速切换用户时两个会话各有一份代理，只让前台的转屏
-    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
-    if (!session) return true;
-    CFTypeRef value = CFDictionaryGetValue(session, kCGSessionOnConsoleKey);
-    bool on = !value || CFGetTypeID(value) != CFBooleanGetTypeID() || CFBooleanGetValue(value);
-    CFRelease(session);
-    return on;
 }
 
 static bool apply(int r, uint64_t now) {
@@ -427,7 +520,7 @@ static void on_event(void *target, void *refcon, void *sender, EventRef e) {
         candidate = c, settle_since = ts;
         return;
     }
-    if (c < 0 || c == current || busy || fade_phase != FADE_IDLE || ts < next_allowed ||
+    if (!started || c < 0 || c == current || busy || fade_phase != FADE_IDLE || ts < next_allowed ||
         elapsed(settle_since, ts) < SETTLE)
         return;
     if (!on_console()) return;
@@ -482,6 +575,11 @@ int main(void) {
     if (notify_register_check(NOTE, &token) != NOTIFY_STATUS_OK) { LOG("注册 %{public}s 失败", NOTE); return 1; }
     uint64_t state = 0;
     if (notify_get_state(token, &state) == NOTIFY_STATUS_OK) generation = (uint32_t)(state >> 32);   // 接着上一个实例的代数
+    if (notify_register_check(ACTUAL_NOTE, &actual_token) != NOTIFY_STATUS_OK) {
+        actual_token = -1;
+        LOG("注册 %{public}s 失败，屏幕角度只能用 CGDisplayRotation", ACTUAL_NOTE);
+    }
+    if (notify_register_check(SCROLLDIR_NOTE, &scrolldir_token) != NOTIFY_STATUS_OK) scrolldir_token = -1;
 
     signal(SIGTERM, SIG_IGN);
     dispatch_source_t term = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
@@ -498,9 +596,14 @@ int main(void) {
     fade_timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0, on_fade_timer, NULL);
     CFRunLoopAddTimer(CFRunLoopGetCurrent(), fade_timer, kCFRunLoopDefaultMode);
 
-    publish(read_display_r(), false);                   // 立即同步屏幕真实角度（含开机持久化旋转），也清掉上个实例遗留的"转屏中"
-    LOG("启动 R=%d", current);
+    // 第一次发布由 startup_check 做（马上就跑）：要在控制台会话、角度可信时才发布，不按刚起来时可能过时的
+    // CGDisplayRotation 读数发布（上机：新用户会话起来时读到 R=0，画面实际是 R=90）
+    startup_deadline = CFAbsoluteTimeGetCurrent() + STARTUP_MAX;
+    CFRunLoopTimerSetNextFireDate(settle_timer, CFAbsoluteTimeGetCurrent());
     CGDisplayRegisterReconfigurationCallback(on_reconfig, NULL);
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), &scrolldir_token, on_scroll_direction,
+                                    CFSTR("SwipeScrollDirectionDidChangeNotification"), NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
     int config_token;
     if (notify_register_dispatch(CONFIG_NOTE, &config_token, dispatch_get_main_queue(), ^(int t) {
             (void)t;

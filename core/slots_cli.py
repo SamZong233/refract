@@ -6,7 +6,10 @@
   list                       列出系统、分区与设备状态
   new <版本> [--slices 4/5]   新建系统记录（不碰设备；分区默认覆盖 s1s2 安装），配置取目标默认值
   set <编号> [--slices 4/5] [--features …] [--jailbreak-mode …] [--data-protection …] [--bootargs …]
-                             改系统的分区（仅未装时）或配置
+             [--setting 键=值 …]  改系统的分区（仅未装时）或配置；--setting 可重复，覆盖补丁声明的开关
+                             （值 true/false/数字/字符串；"键=" 去掉覆盖、回到端口默认值）。已装的系统改了开关
+                             要重跑 patch-rootfs 再 build 才在设备上生效（不用重装，记录里标 settings_pending_rootfs）
+  settings <编号|版本> [--json] 列出这个系统能改的开关：端口默认值、记录里的覆盖、实际生效的值
   identify                   在设备上识别分区（System 看版本、Data 看系统标记），核对系统记录（需要 ramdisk）
   install <编号> [--keep-data] 安装（建卷、写系统、补丁）并构建启动包
   rebuild <编号>              重建启动包
@@ -16,6 +19,8 @@
   adopt <版本> <sN> <sM>      认领设备上已装好、没有记录的系统（检查 System 版本，给 Data 写系统标记）
   format <sN>                清空分区内容（受权限与 donor 门禁约束）
   snapshot / verify          生成 / 检查 donor 快照
+  sep                        只加载 SEP（需要 ramdisk）：原机卷只读挂载，固件要暂存时只用 ramdisk 内存盘，不写任何卷；
+                             给外部只读检查用（例如挂加密的原机 Data 之前）
   rebind-device              把记录改绑到当前连接设备的 ECID
 """
 import argparse
@@ -147,8 +152,12 @@ def describe(sid, record):
     if record.get("adopted"):
         state += "（认领）"
     boot_text = "未构建" if not boot else ("过期" if boot.get("stale") else "已构建")
+    overrides = config.get("settings") or {}
+    extra = f"  开关覆盖 {len(overrides)} 项" if overrides else ""
+    if record.get("settings_pending_rootfs"):
+        extra += "（待 patch-rootfs）"
     return (f"{sid:<9} {record['names']['system']}  s{record['system']}/s{record['data']}  {state}  "
-            f"Data {config['data_protection']}{'  ' + mode if mode else ''}  启动包 {boot_text}")
+            f"Data {config['data_protection']}{'  ' + mode if mode else ''}  启动包 {boot_text}{extra}")
 
 
 def cmd_list(args):
@@ -230,14 +239,98 @@ def cmd_rename(args):
     return 0
 
 
+def parse_setting_value(text):
+    """--setting 的值：true/false（yes/no/on/off 也认）→ 布尔，整数、小数 → 数字，空 → None（去掉覆盖），其余原样是字符串。"""
+    raw = text.strip()
+    lowered = raw.lower()
+    if raw == "":
+        return None
+    if lowered in ("true", "yes", "on"):
+        return True
+    if lowered in ("false", "no", "off"):
+        return False
+    for kind in (int, float):
+        try:
+            return kind(raw)
+        except ValueError:
+            pass
+    return raw
+
+
+def setting_table(version):
+    """这个版本的目标里能改的开关：{键: (端口默认值, [声明它的补丁 id])}。"""
+    from . import patch
+    from .context import load_target
+    return patch.declared_settings(load_target(slots.VERSION_TARGETS[version]))
+
+
+def parse_setting_changes(items, table):
+    """--setting 键=值 列表 → {键: 值或 None}。键必须是补丁声明过的；端口默认值是布尔/数字的，值也要同类。"""
+    changes = {}
+    for item in items or ():
+        key, sep, text = item.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise slots.SlotError(f"--setting 要写成 键=值（去掉覆盖写 键=）：{item}")
+        if key not in table:
+            known = "、".join(sorted(table)) or "（这个系统的补丁没有声明任何开关）"
+            raise slots.SlotError(f"不认识的开关 {key}。可改的：{known}")
+        value = parse_setting_value(text)
+        default = table[key][0]
+        if value is not None and isinstance(default, bool) and not isinstance(value, bool):
+            raise slots.SlotError(f"{key} 是开关，值只能是 true/false：{text}")
+        if (value is not None and isinstance(default, (int, float)) and not isinstance(default, bool)
+                and (isinstance(value, bool) or not isinstance(value, (int, float)))):
+            raise slots.SlotError(f"{key} 要填数字：{text}")
+        changes[key] = value
+    return changes
+
+
 def cmd_set(args):
+    changes = {}
+    if args.setting:
+        changes = parse_setting_changes(args.setting, setting_table(slots.get_system(_state(), args.id)["version"]))
+
     def apply(state):
         record = slots.get_system(state, args.id)
         if args.slices:
             state = slots.set_slices(state, args.id, *parse_pair(args.slices))
-        return slots.set_config(state, args.id, _config_from(args, record["config"]))
+        state = slots.set_config(state, args.id, _config_from(args, record["config"]))
+        return slots.set_settings(state, args.id, changes) if changes else state
     state = _update(apply)
-    print(describe(args.id, state["systems"][args.id]))
+    record = state["systems"][args.id]
+    print(describe(args.id, record))
+    if changes and record.get("settings_pending_rootfs"):
+        print(f"{args.id} 已装：开关要在设备上生效，需要重跑 patch-rootfs 再 build（不用重装、不清数据）：\n"
+              f"  sudo .venv/bin/python refract.py patch-rootfs --system {args.id}\n"
+              f"  sudo .venv/bin/python refract.py build --system {args.id}")
+    return 0
+
+
+def cmd_settings(args):
+    """列出能改的开关。参数是系统编号时带上记录里的覆盖；是版本（如 macos12）时只列端口默认值。"""
+    state = _state()
+    if args.id in slots.VERSION_TARGETS:
+        version, overrides, sid = args.id, {}, None
+    else:
+        record = slots.get_system(state, args.id)
+        version, overrides, sid = record["version"], dict(record["config"].get("settings") or {}), args.id
+    table = setting_table(version)
+    rows = {key: {"default": default, "override": overrides.get(key), "overridden": key in overrides,
+                  "value": overrides.get(key, default), "patches": owners}
+            for key, (default, owners) in sorted(table.items())}
+    unknown = sorted(set(overrides) - set(table))
+    if args.json:
+        print(json.dumps({"system": sid, "version": version, "settings": rows, "unknown_overrides": unknown,
+                          "pending_rootfs": bool(sid and state["systems"][sid].get("settings_pending_rootfs"))},
+                         ensure_ascii=False, indent=2))
+        return 0
+    print(f"{sid or version} 的开关（端口默认值 → 实际值；* 为记录里的覆盖）：")
+    for key, row in rows.items():
+        mark = "*" if row["overridden"] else " "
+        print(f"  {mark} {key:<34} {row['default']!s:<6} → {row['value']!s:<6} {', '.join(row['patches'])}")
+    for key in unknown:
+        print(f"  ! {key}：记录里有覆盖，但现在的补丁没有声明它（不生效；slots set {sid} --setting {key}= 去掉）")
     return 0
 
 
@@ -266,6 +359,23 @@ def cmd_rebind_device(args):
 
 
 # ---------------------------------------------------------------- 设备操作
+
+def cmd_sep(args):
+    """在 ramdisk 里加载 SEP，别的什么都不做。不绑定系统：s1 和 Preboot 只读挂载，
+    固件需要暂存时只用 ramdisk 内存盘，不读写挂载任何卷（Ramdisk.ensure_sep / R-19）。
+    s1 若是这次才挂到 /mnt1 的，结束时卸掉，不留给后面的步骤。SEP 不应答时以非零退出。"""
+    ctx, flow = _device_flow("device")
+    try:
+        before = flow.rd.sh("/sbin/mount", check=False)
+        flow.rd.require_sep()
+        if b" on /mnt1 " not in before:
+            flow.rd.umount("/mnt1")
+        print("SEP 已应答：" + flow.rd.sh("/usr/libexec/seputil --ping 2>&1", check=False)
+              .decode(errors="replace").strip())
+    finally:
+        flow.close()
+    return 0
+
 
 def cmd_snapshot(args):
     from . import slots_device
@@ -489,8 +599,14 @@ def build_parser():
     st = sub.add_parser("set")
     st.add_argument("id")
     st.add_argument("--slices", default=None, help="改分区（仅未装时）")
+    st.add_argument("--setting", action="append", default=None, metavar="键=值",
+                    help="覆盖补丁声明的开关（可重复；值 true/false/数字/字符串，键= 去掉覆盖）；可改的键见 slots settings")
     _config_args(st)
     st.set_defaults(fn=cmd_set)
+    sg = sub.add_parser("settings", help="列出能改的开关、端口默认值与记录里的覆盖")
+    sg.add_argument("id", help="系统编号，或版本（如 macos12，只看默认值）")
+    sg.add_argument("--json", action="store_true")
+    sg.set_defaults(fn=cmd_settings)
     rn = sub.add_parser("rename", help="改系统名称；设备上已有的卷一起改名（需要 ramdisk）")
     rn.add_argument("id")
     rn.add_argument("name")
@@ -522,6 +638,7 @@ def build_parser():
     f.add_argument("slice")
     f.set_defaults(fn=cmd_format)
     sub.add_parser("snapshot").set_defaults(fn=cmd_snapshot)
+    sub.add_parser("sep", help="只加载 SEP（只读，不写任何卷；需要 ramdisk）").set_defaults(fn=cmd_sep)
     sub.add_parser("verify").set_defaults(fn=cmd_verify)
     sub.add_parser("rebind-device").set_defaults(fn=cmd_rebind_device)
     return p

@@ -1,4 +1,7 @@
-"""温控（实验性，默认关）：把原机 iPadOS 15.8.8 的 thermalmonitord 整个搬来，顶替 macOS 自带的。
+"""温控：把原机 iPadOS 15.8.8 的 thermalmonitord 整个搬来，顶替 macOS 自带的。
+
+状态：补丁本身默认关（ctx.t 没写 ios_thermalmonitord 时不装）；**j81 在 ports/j81.py 里已开启**（用户 2026-12-22
+决定），但**从没在设备上跑过**。装上后的第一次开机请按下面"要观察的症状"核对一遍。
 
 现状：macOS 12 的 thermalmonitord 只有 Mac 机型的模型（字符串 "no thermal model for device"），在 J81 上没有
 持续温控；硬件只剩 SoC 的 dietempctl（设备树 loop-release-temp 80 ℃）与 tempsensor 的 alarm-temp 100 ℃ 兜底。
@@ -10,13 +13,24 @@ thermalpressurelevel（gasgauge_compat.c），有人写就是真实等级。
 原样拷 /usr/libexec/thermalmonitord、它的 LaunchDaemon 与 System/Library/ThermalMonitor（若有），
 LC_BUILD_VERSION 改 macOS、依赖路径按原样（macOS 有同名框架）、保留原权限 ad-hoc 重签、进信任缓存。
 
-为什么默认关：没在设备上跑过。已知风险——
+已知风险——
 - 依赖：iOS 版可能链接 macOS 没有的框架（构建时逐条检查，缺任何一个就不装、打日志，不会装出起不来的东西）；
   有同名框架但缺符号时，dyld 启动即失败，launchd 节流重启（日志里能看到），不影响别的进程；
 - 行为：它直接控制 CLPC（CPU/GPU 性能上限）、背光上限，并发 thermalstatus 通知；读不到某些传感器时可能
   保守降频，整机变慢；
 - 与 macOS 版同 Label（com.apple.thermalmonitord），整文件替换，不会两份同时跑。
-开：端口配置写 "ios_thermalmonitord": True 后重建、重装 rootfs 补丁；关：改回 False 再装一次（恢复 macOS 原版两文件）。
+
+要观察的症状（在 iPad 的 macOS 里）：
+- 起没起来：`log show --last 10m --predicate 'process == "thermalmonitord"' | tail`，有没有 dyld 报错、
+  反复退出（launchd "exited due to"、"throttling respawn"）；`pgrep -l thermalmonitord` 应有一个常驻进程；
+- 等级对不对：`pmset -g therm`（CPU_Speed_Limit 平时应是 100，"No thermal warning level"）；
+  `log stream --predicate 'process == "thermalmonitord"'` 看压力等级和降频的决定；
+- 副作用：平时（不热）也明显变慢、CPU_Speed_Limit 长期低于 100、屏幕亮度被压低拉不上去，或者反过来
+  长时间高负载后机身烫手、没有任何降频，都说明模型在 macOS 上不对，应关掉。
+
+关：ports/j81.py 改成 "ios_thermalmonitord": False（或 `refract.py slots set <编号> --setting ios_thermalmonitord=false`），
+重建后重跑 patch-rootfs（`refract.py patch-rootfs --system <编号>`，再 `build`）：设备上换回 macOS 原版两文件
+（见 rootfs/thermal.py），不用重装、不清数据。开：同样改回 True 再走一遍。
 """
 import plistlib
 import shutil

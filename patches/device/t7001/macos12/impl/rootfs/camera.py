@@ -5,6 +5,8 @@
 DAL 插件（camera_plugin.c）；插件跑在用摄像头的 App 里，App 沙盒只放行 com.apple.appleh13camerad 这个服务名，
 守护进程借用它，苹果的 appleh13camerad 的 launchd 项（等 H13 硬件的 IOKit 事件才起）整个换成我们的。
 守护进程权限 = appleh13camerad 的权限 + AppleH6CamInUserClient。
+守护进程空闲 30 秒自行退出（launchd 按 MachServices 按需再拉起），所以 launchd 项不设 KeepAlive。
+两份源码与 build 自身的源码都计入 ipados._camera_digest，改了就会增量重编。
 """
 import plistlib
 import shutil
@@ -49,8 +51,9 @@ def build(ipad, mac, root, sign, entitlements):
     daemon = root / DAEMON
     daemon.parent.mkdir(parents=True, exist_ok=True)
     daemon.unlink(missing_ok=True)
+    # IOKit：界面角度在 refract-rotate 发布之前取 DT /chosen display-rotation
     subprocess.run([*CLANG, "-fobjc-arc", *(f for n in ("Foundation", "CoreMedia", "CoreVideo", "IOSurface", "Accelerate",
-                                                      "Security")
+                                                      "Security", "IOKit")
                                             for f in ("-framework", n)), "-lbsm",   # 来访者校验：SecTask、audit_token_to_*
                     str(here / "appleh6camerad.m"), "-o", str(daemon)], check=True)
     rights = plistlib.loads(entitlements(mac / H13_DAEMON))
