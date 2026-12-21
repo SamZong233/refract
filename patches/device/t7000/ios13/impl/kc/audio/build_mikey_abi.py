@@ -129,9 +129,11 @@ def mikey_abi(paths, audit):
     patches = []
     for address, before, after, purpose in LOAD_PATCHES:
         ins = disassemble(old, address, 4)[0]
-        assert ins.mnemonic == 'ldr' and ins.operands[-1].mem.disp == before, (h(address), ins.op_str)
+        if not (ins.mnemonic == 'ldr' and ins.operands[-1].mem.disp == before):
+            raise AssertionError((h(address), ins.op_str))
         word = struct.unpack('<I', old.read(address, 4))[0]
-        assert (word >> 30) == 3 and before % 8 == 0 and after % 8 == 0
+        if not ((word >> 30) == 3 and before % 8 == 0 and after % 8 == 0):
+            raise AssertionError('(word >> 30) == 3 and before % 8 == 0 and after % 8 == 0')
         changed = (word & ~(0xfff << 10)) | ((after // 8) << 10)
         patches.append(dict(address=h(address), old_word=h(word), new_word=h(changed),
                             old_offset=h(before), new_offset=h(after), evidence=purpose,

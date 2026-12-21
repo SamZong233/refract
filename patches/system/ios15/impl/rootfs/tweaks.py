@@ -25,9 +25,16 @@ def _sign(path, preserve=True):
     if preserve:
         cmd.append(PRESERVE)
     subprocess.run(cmd + [str(path)], check=True, capture_output=True)
+    return _cdhash(path)
+
+
+def _cdhash(path):
     import re
     info = subprocess.run(["codesign", "-dvvv", str(path)], capture_output=True, text=True).stderr
-    return re.search(r"CDHash=([0-9a-f]{40})", info).group(1)
+    match = re.search(r"CDHash=([0-9a-f]{40})", info)
+    if match is None:
+        raise ValueError(f"{path}: 读不到 CDHash")
+    return match.group(1)
 
 
 def build(mode):
@@ -45,17 +52,24 @@ def deploy(ctx, mode):
     ctx.installation.mount_system()
     if not any(f"on /mnt6 " in l for l in session.sh("/sbin/mount").decode().splitlines()):
         raise ValueError("System 未挂载于 /mnt6")
-    # launchd：改已部署到 /mnt6 的那份，插 LC_LOAD_WEAK_DYLIB，4K 重签（保留 entitlements）
-    patched = common.patch_launchd(session.sh("cat /mnt6/" + LAUNCHD))
+    # launchd：改已部署到 /mnt6 的那份，插 LC_LOAD_WEAK_DYLIB，4K 重签（保留 entitlements）。
+    # 重跑 finalize 时 /mnt6 上的已是打过的版本：不再插（会重复），原样取它的 cdhash。
+    current = session.sh("cat /mnt6/" + LAUNCHD)
     out_launchd = OUT / "launchd"
-    out_launchd.write_bytes(patched)
-    launchd_cdhash = _sign(out_launchd, preserve=True)
+    launchd_patched = common.has_systemhook(current)
+    if launchd_patched:
+        out_launchd.write_bytes(current)
+        launchd_cdhash = _cdhash(out_launchd)
+    else:
+        out_launchd.write_bytes(common.patch_launchd(current))
+        launchd_cdhash = _sign(out_launchd, preserve=True)
     # System 直写：systemhook（launchd 加载时即可用）+ 打补丁的 launchd
     session.sh("mkdir -p /mnt6/usr/lib")
     session.deploy_path(str(report["systemhook"]), "/mnt6/usr/lib/refract-systemhook.dylib", uid=0, gid=0)
     session.sh("chmod 755 /mnt6/usr/lib/refract-systemhook.dylib")
-    session.deploy_path(str(out_launchd), "/mnt6/" + LAUNCHD, uid=0, gid=0)
-    session.sh("chmod 755 /mnt6/" + LAUNCHD)
+    if not launchd_patched:
+        session.deploy_path(str(out_launchd), "/mnt6/" + LAUNCHD, uid=0, gid=0)
+        session.sh("chmod 755 /mnt6/" + LAUNCHD)
     # ellekit：rootful 直落 System /usr/lib、/Library；rootless 先放 STAGE，firstboot 拷到 /var/jb
     base = f"/mnt6/{STAGE}" if mode == "rootless" else "/mnt6"
     for _src, dst_rel, _id in common.ELLEKIT:
@@ -66,6 +80,6 @@ def deploy(ctx, mode):
     session.sh(f'mkdir -p "{base}/usr/lib/TweakInject"' if mode == "rootful"
                else f'mkdir -p "/mnt6/{STAGE}/usr/lib/TweakInject"')
     session.sync()
-    report.update(launchd_cdhash=launchd_cdhash)
+    report.update(launchd_cdhash=launchd_cdhash, launchd_already_patched=launchd_patched)
     (OUT / "tweaks.cdhashes").write_text(f"{report['systemhook_cdhash']}\n{launchd_cdhash}\n")
     return report

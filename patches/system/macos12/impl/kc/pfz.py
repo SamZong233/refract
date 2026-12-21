@@ -23,11 +23,7 @@ def _branch(pc, target):
     return 0x14000000 | ((delta >> 2) & 0x3ffffff)
 
 
-def locate(kernel):
-    word = lambda va: struct.unpack_from("<I", kernel.data, kernel.offset(va, 4))[0]
-    s = kernel.data.find(MARK)
-    seg = next(g for g in kernel.segs if g["fo"] <= s < g["fo"] + g["fs"])
-    site = text_refs(kernel, seg["vm"] + s - seg["fo"])[0]
+def _hook_from(kernel, word, site):
     call = next(pc for pc in range(site, site - 0x80, -4) if word(pc) >> 26 == 0x25)
     x1 = word(call - 8)
     if x1 & 0xffc003ff != 0x910003e1:                       # add x1, sp, #K
@@ -40,6 +36,24 @@ def locate(kernel):
                 and (st >> 5) & 31 == adrp & 31 and st & 31 == ldr & 31 == 8:
             return pc + 8
     raise ValueError("commpage 文本页内核地址的保存点没找到")
+
+
+def locate(kernel):
+    """特征必须唯一：字符串只出现一次；它的各处引用里恰好一处能定位到保存点。"""
+    word = lambda va: struct.unpack_from("<I", kernel.data, kernel.offset(va, 4))[0]
+    s = kernel.data.find(MARK)
+    if s < 0 or kernel.data.find(MARK, s + 1) >= 0:
+        raise ValueError(f"{MARK!r} 不存在或不唯一")
+    seg = next(g for g in kernel.segs if g["fo"] <= s < g["fo"] + g["fs"])
+    hooks, errors = set(), []
+    for site in text_refs(kernel, seg["vm"] + s - seg["fo"]):
+        try:
+            hooks.add(_hook_from(kernel, word, site))
+        except (ValueError, StopIteration) as e:
+            errors.append(f"{site:#x}: {e or 'bl 没找到'}")
+    if len(hooks) != 1:
+        raise ValueError(f"commpage 文本页保存点定位到 {len(hooks)} 处 {sorted(map(hex, hooks))} {errors}")
+    return hooks.pop()
 
 
 def build(input_path, output_dir):

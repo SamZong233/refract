@@ -23,8 +23,12 @@ J96_DYLD_CACHE = 'System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64'
 
 
 def sha(path):
+    # hashlib.file_digest is 3.11+; the supported floor is 3.10.
+    digest = hashlib.sha256()
     with Path(path).open('rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def write_json(path, data):

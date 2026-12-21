@@ -39,6 +39,15 @@ def img4_items(data):
     return items
 
 
+def _write_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 class Llb:
     def __init__(self, ctx, rd):
         self.ctx, self.rd = ctx, rd
@@ -102,19 +111,19 @@ class Llb:
     def extract_im4m(self):
         """读 LLB 位置：原版就更新备份；取出 ticket 写到 <这一代>/IM4M.bin。"""
         kind, img4 = self.current()
+        if kind not in ("illb", "logo"):
+            log.die(f"LLB 位置是未知类型 {kind}，不提取")
+        # 先取出 ticket（img4 能完整解析）再动备份；备份与 IM4M 都先写临时文件再替换，中途失败不留半个文件
+        im4m = self._im4m(img4)
         if kind == "illb":
             path = self.backup_path()
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(img4)
+            _write_atomic(path, img4)
             log.log(f"LLB 为原版，已备份 → {path}")
-        elif kind == "logo":
-            log.log("LLB 位置当前是 logo（默认进 DFU），ticket 相同，照常提取")
         else:
-            log.die(f"LLB 位置是未知类型 {kind}，不提取")
+            log.log("LLB 位置当前是 logo（默认进 DFU），ticket 相同，照常提取")
         out = os.path.join(target.generation_dir(), "IM4M.bin")
-        with open(out, "wb") as f:
-            f.write(self._im4m(img4))
+        _write_atomic(out, im4m)
         log.log(f"新 IM4M: {out} ({os.path.getsize(out)} 字节)")
         return out
 

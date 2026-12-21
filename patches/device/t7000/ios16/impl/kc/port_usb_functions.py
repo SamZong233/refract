@@ -28,7 +28,7 @@ AppleUSBDeviceAudioController 对 AppleUSBAudio 的引用按本步刚放置的 A
 import json
 from pathlib import Path
 
-from .transplant.apply import donor_8plus, transplant_kext
+from .transplant.apply import LEGACY_WEAK, donor_8plus, transplant_kext
 
 AUDIO = "com.apple.driver.AppleUSBAudio"
 OVERRIDES = {
@@ -68,7 +68,7 @@ def build(input_path, output_dir):
             overrides.update({a: _moved(reports[AUDIO]["layout"], a) for a in AUDIO_REFS})
         out = output_dir / f"kernel.{bundle.rsplit('.', 1)[1]}.raw"
         reports[bundle] = transplant_kext(current, donor, bundle, out, overrides=overrides,
-                                          cache_dir=output_dir.parent / "transplant-cache")
+                                          cache_dir=output_dir.parent / "transplant-cache", verified_weak=LEGACY_WEAK)
         current = out
     report = dict(output_kernel=str(current),
                   kexts={b: dict(header_slot=r["header_slot"], verify=r["verify"]) for b, r in reports.items()})

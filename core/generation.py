@@ -117,7 +117,10 @@ def _retire(base, src, label):
 
 
 def ensure(ctx, irecovery):
-    """iBEC 已就绪（Recovery 模式）时调用。返回 True 表示这次开了新一代（旧状态已作废）。"""
+    """iBEC 已就绪（Recovery 模式）时调用。返回 True 表示这次开了新一代（旧状态已作废）。
+
+    本进程在这之前读到的记录（系统、分区、donor…）属于原来那一代：只要当前代次变了（切到别的记录、
+    或旧记录被作废），就置 ctx.generation_switched，调用方在 ramdisk 就绪后中止，要求重新运行。"""
     if ctx.dry_run:
         return False
     try:
@@ -130,6 +133,7 @@ def ensure(ctx, irecovery):
         raise IBootLost("iBEC 里读不到 ECID（设备已离开 Recovery，可能被看门狗复位）")
     base = target.state_dir()
     record = _record(base)
+    previous = record.get("current")
     client = _Client(irecovery)
     try:
         token = client.getenv(VAR)
@@ -139,6 +143,8 @@ def ensure(ctx, irecovery):
             log.log(f"设备 {ecid} 代次 {token}：切换到它的记录")
             record["current"] = [ecid, token]
             _save_record(base, record)
+            if previous:
+                ctx.generation_switched = True
             return False
 
         fresh = not token
@@ -153,12 +159,12 @@ def ensure(ctx, irecovery):
 
     new_dir = os.path.join(base, ecid, token)
     owner = _legacy_owner(base)
+    retired = 0
     if fresh and owner in (ecid, ""):
         # 分代以前装的：没法知道升级前有没有刷过机，照旧沿用
         log.log(f"设备 {ecid} 首次分代（标记 {token}），沿用现有记录")
         _move_items(base, new_dir)
     else:
-        retired = 0
         if owner in (ecid, ""):
             _retire(base, base, f"{ecid}-legacy")
             retired += 1
@@ -174,4 +180,6 @@ def ensure(ctx, irecovery):
     os.makedirs(new_dir, exist_ok=True)
     record["current"] = [ecid, token]
     _save_record(base, record)
+    if retired or (previous and previous != [ecid, token]):
+        ctx.generation_switched = True
     return not (fresh and owner in (ecid, ""))

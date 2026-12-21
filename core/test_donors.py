@@ -114,5 +114,136 @@ class DonorSnapshotTests(unittest.TestCase):
         self.assertEqual(captured["dir"], os.path.dirname(os.path.abspath(self.dest)))
 
 
+class RefreshFromPrebootTests(unittest.TestCase):
+    """原机是 iOS 15 的机型（j81）：SEP 固件在 Preboot，不在 s1；比对个性化文件要从 Preboot 读。"""
+    SEP = donors.SEP_FIRMWARE
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="donor-refresh-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.dest = os.path.join(self.tmp, "ECID")
+        os.makedirs(os.path.join(self.dest, os.path.dirname(self.SEP)))
+        with open(os.path.join(self.dest, self.SEP), "wb") as stream:
+            stream.write(b"sep-v1")
+        import plistlib
+        self.version = plistlib.dumps({"ProductBuildVersion": "19H384"})
+        patcher = mock.patch.object(donors, "_preboot_slice", return_value=4)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    HASH = "A" * 40
+
+    def session(self, preboot_sep, build_plist, dirs=None, active=None):
+        """dirs：Preboot 下各 manifest 目录里的 SEP 固件（目录名 → 内容）；active：Preboot 根上的 active。"""
+        calls = []
+        dirs = {self.HASH: preboot_sep} if dirs is None else dirs
+        active = self.HASH if active is None else active
+
+        class Session:
+            def mount(self, *a, **k): calls.append("mount")
+            def umount(self, *a, **k): calls.append("umount")
+            def sh(self, cmd, check=True, timeout=120):
+                calls.append(cmd)
+                if cmd.startswith("cat") and "SystemVersion.plist" in cmd:
+                    return build_plist
+                if cmd.startswith("for d in /mnt8/[0-9A-F]*"):
+                    return "".join(name + "\n" for name in dirs).encode()
+                if cmd.startswith("cat /mnt8/active"):
+                    return active.encode()
+                for name, data in dirs.items():
+                    if cmd.startswith(f"cat /mnt8/{name}/"):
+                        return data
+                return b""                       # s1 上没有 SEP 固件与基带文件
+        return Session(), calls
+
+    def test_same_preboot_sep_is_not_stale(self):
+        session, calls = self.session(b"sep-v1", self.version)
+        with mock.patch.object(donors, "snapshot_device") as snap:
+            self.assertFalse(donors.refresh_if_stale(session, 1, self.dest, "ECID", "19H384"))
+        snap.assert_not_called()
+        self.assertTrue(any("mount_apfs -o ro /dev/disk0s1s4 /mnt8" in c for c in calls))
+
+    def test_changed_preboot_sep_regenerates_snapshot(self):
+        session, _ = self.session(b"sep-v2", self.version)
+        with mock.patch.object(donors, "snapshot_device") as snap, mock.patch.object(donors.log, "warn"), \
+                mock.patch.object(donors.log, "log"):
+            self.assertTrue(donors.refresh_if_stale(session, 1, self.dest, "ECID", "19H384"))
+        snap.assert_called_once()
+
+    def test_s1_no_longer_native_skips_preboot(self):
+        session, calls = self.session(b"sep-v2", b"")       # s1 上读不到原机 SystemVersion
+        with mock.patch.object(donors, "snapshot_device") as snap:
+            self.assertFalse(donors.refresh_if_stale(session, 1, self.dest, "ECID", "19H384"))
+        snap.assert_not_called()
+        self.assertFalse(any("/mnt8" in c for c in calls))
+
+
+class ReadPrebootTests(unittest.TestCase):
+    """R-14：残留的 /mnt8 挂载先卸掉；Preboot 有多个 manifest 目录时按 active 选，说不清就报错。"""
+    SEP = donors.SEP_FIRMWARE
+    OLD, NEW = "1" * 40, "2" * 40
+
+    def session(self, dirs, active=b"", mount_fails=False):
+        calls = []
+
+        class Session:
+            def sh(self, cmd, check=True, timeout=120):
+                calls.append(cmd)
+                if "mount_apfs" in cmd and mount_fails:
+                    raise SystemExit("mount failed")
+                if cmd.startswith("for d in /mnt8/[0-9A-F]*"):
+                    return "".join(name + "\n" for name in dirs).encode()
+                if cmd.startswith("cat /mnt8/active"):
+                    return active
+                for name, data in dirs.items():
+                    if cmd.startswith(f"cat /mnt8/{name}/"):
+                        return data
+                return b""
+        return Session(), calls
+
+    def test_stale_mount_is_unmounted_before_mount(self):
+        session, calls = self.session({self.NEW: b"sep"}, active=self.NEW.encode())
+        self.assertEqual(donors._read_preboot(session, 4, self.SEP), b"sep")
+        mount = next(i for i, c in enumerate(calls) if "mount_apfs" in c)
+        self.assertTrue(any(c.startswith("/sbin/umount /mnt8") for c in calls[:mount]))
+        self.assertTrue(calls[-1].startswith("/sbin/umount /mnt8"))
+
+    def test_mount_failure_still_unmounts(self):
+        session, calls = self.session({}, mount_fails=True)
+        with self.assertRaises(SystemExit):
+            donors._read_preboot(session, 4, self.SEP)
+        self.assertTrue(calls[-1].startswith("/sbin/umount /mnt8"))
+
+    def test_active_selects_directory(self):
+        session, calls = self.session({self.OLD: b"old", self.NEW: b"new"}, active=self.NEW.encode() + b"\n")
+        self.assertEqual(donors._read_preboot(session, 4, self.SEP), b"new")
+        self.assertFalse(any(c.startswith(f"cat /mnt8/{self.OLD}/") for c in calls))
+
+    def test_lowercase_active_is_normalized(self):
+        session, _ = self.session({"ABCDEF" + "0" * 34: b"sep"}, active=("abcdef" + "0" * 34).encode())
+        self.assertEqual(donors._read_preboot(session, 4, self.SEP), b"sep")
+
+    def test_single_directory_without_active(self):
+        session, _ = self.session({self.NEW: b"sep"})
+        self.assertEqual(donors._read_preboot(session, 4, self.SEP), b"sep")
+
+    def test_several_directories_without_active_fail(self):
+        session, calls = self.session({self.OLD: b"old", self.NEW: b"new"})
+        with self.assertRaises(donors.DonorError):
+            donors._read_preboot(session, 4, self.SEP)
+        self.assertTrue(calls[-1].startswith("/sbin/umount /mnt8"))
+
+    def test_active_without_file_but_other_directory_has_it_fails(self):
+        session, _ = self.session({self.OLD: b"old"}, active=self.NEW.encode())
+        with self.assertRaises(donors.DonorError):
+            donors._read_preboot(session, 4, self.SEP)
+
+    def test_no_directory_returns_empty(self):
+        session, _ = self.session({}, active=self.NEW.encode())
+        self.assertEqual(donors._read_preboot(session, 4, self.SEP), b"")
+        session, _ = self.session({})
+        self.assertEqual(donors._read_preboot(session, 4, self.SEP), b"")
+
+
 if __name__ == "__main__":
     unittest.main()

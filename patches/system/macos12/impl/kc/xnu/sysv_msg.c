@@ -187,6 +187,14 @@ int refract_msgctl(proc_t p, struct msgctl_args *uap, int32_t *retval)
 			return eval;
 		}
 		MSG_LOCK();
+		/* copyin 期间放了锁：队列可能已被删掉、槽位被别人重建（_seq 变了），或属主/权限被改，全部重查 */
+		if (q->msg_qbytes == 0 || q->msg_perm._seq != IPCID_TO_SEQ(uap->msqid)) {
+			eval = EINVAL;
+			goto out;
+		}
+		if ((eval = refract_ipcperm(cred, &q->msg_perm, IPC_M))) {
+			goto out;
+		}
 		if (ds.msg_qbytes > q->msg_qbytes && (eval = suser(cred, NULL)) != 0) {
 			goto out;
 		}
@@ -375,7 +383,8 @@ int refract_msgsnd_nocancel(proc_t p, struct msgsnd_args *uap, int32_t *retval)
 				eval = EINTR;
 				goto out;
 			}
-			if (q->msg_qbytes == 0) {
+			/* 睡眠期间队列可能被删后同槽位重建：_seq 不符就当已删除，不能往别人的新队列里写 */
+			if (q->msg_qbytes == 0 || q->msg_perm._seq != IPCID_TO_SEQ(uap->msqid)) {
 				eval = EIDRM;
 				goto out;
 			}
@@ -466,7 +475,7 @@ int refract_msgsnd_nocancel(proc_t p, struct msgsnd_args *uap, int32_t *retval)
 		panic("didn't use all the msg segments");
 	}
 	q->msg_perm.mode &= ~MSG_LOCKED;
-	if (q->msg_qbytes == 0) {       /* 拷贝期间队列被删了 */
+	if (q->msg_qbytes == 0 || q->msg_perm._seq != IPCID_TO_SEQ(uap->msqid)) {       /* 拷贝期间队列被删了 */
 		msg_freehdr(msghdr);
 		wakeup(q);
 		eval = EIDRM;

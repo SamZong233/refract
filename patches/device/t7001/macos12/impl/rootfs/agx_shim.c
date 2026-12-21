@@ -15,7 +15,12 @@
  * A8X 实测不支持、_MTLDevice 却因 featureProfile 伪装成 A12 而回 YES 的能力，统一改回 NO/真实上限（见 UNSUPPORTED、LIMITS）：
  * 片元写 buffer/texture、raster order group、tile/imageblock、quad/simd、非均匀线程组、baseInstance/indirect/ICB、
  * 分层渲染/多视口、BC 压缩——要么管线创建失败，要么 API 抛 APINotSupported，要么静默不画；回 NO 后调用方走通用路径。
- * supportsFamily: 不动（QuartzCore 按 Apple3 位挑像素格式）。supportsProgrammableBlending 保持 YES（帧缓冲读取靠它）。
+ * 公开上限 maxThreadsPerThreadgroup（每维）/ maxThreadgroupMemoryLength 也收紧到 512 / 16352：16352 取 Apple 公开的
+ * A7/A8（iOS GPU family 1/2）表里的线程组内存上限（16 KiB 减去驱动保留的 32 字节）。内部的 maxComputeThreadgroupMemory
+ * （LIMITS）仍是 16384，不收紧：Metal 拿它校验管线，改小可能让现在能建的管线失败；按公开值选分块的调用方都 <= 16352。
+ * supportsFamily: 不动（QuartzCore 按 Apple3 位挑像素格式，macOS 框架另有按 A12 档走的分支；按调用方区分太脆，
+ * 没有上机验证前不改——按 family 选路径的框架仍可能走到 A8X 不支持的路径，靠上面逐项能力查询兜底）。
+ * supportsProgrammableBlending 保持 YES（帧缓冲读取靠它）。
  *
  * 子分配缓冲 private 改 shared：iOS 内核不给 private 资源映射 CPU 地址（virtualAddress 为 0），macOS 的
  * -[MTLIOAccelDevice allocBufferSubDataWithLength:...] 却会按 CPU 地址清零子块，写 0+偏移崩溃（毛玻璃背景）。
@@ -37,6 +42,7 @@
 #include <objc/runtime.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define STORAGE_PRIVATE 2
 #define STORAGE_MEMORYLESS 3
@@ -212,8 +218,51 @@ static const char *const UNSUPPORTED[] = {
 };
 static const struct { const char *sel; IMP imp; } LIMITS[] = {
     {"maxTotalComputeThreadsPerThreadgroup", (IMP)compute_threads},   /* 管线实际上限 512 */
-    {"maxComputeThreadgroupMemory", (IMP)compute_tg_memory},          /* 实际 16384 */
+    {"maxComputeThreadgroupMemory", (IMP)compute_tg_memory},          /* 内部校验用 16384；公开上限另收紧到 16352（见文件头） */
 };
+
+/* 公开的 MTLDevice 上限与上面内部用的一致（_MTLDevice 按伪装的 A12 档给出更大的线程数与线程组内存；MPS、MoltenVK
+ * 等按它们选核函数与分块大小，A8X 上建管线失败或越界）：在原值上收紧，不放大。类型编码对不上就不换。 */
+#define A8X_MAX_THREADS 512
+#define A8X_MAX_TG_MEMORY 16352               /* Apple A7/A8 表的 maxThreadgroupMemoryLength（见文件头） */
+static IMP tg_memory_orig, threads_orig;
+
+static uint64_t max_tg_memory(id self, SEL cmd)
+{
+    uint64_t v = ((uint64_t (*)(id, SEL))tg_memory_orig)(self, cmd);
+    return v < A8X_MAX_TG_MEMORY ? v : A8X_MAX_TG_MEMORY;
+}
+
+static uint64_t clamp_threads(uint64_t v) { return v < A8X_MAX_THREADS ? v : A8X_MAX_THREADS; }
+
+static mtl_size max_threads(id self, SEL cmd)
+{
+    mtl_size s = ((mtl_size (*)(id, SEL))threads_orig)(self, cmd);
+    s.width = clamp_threads(s.width);
+    s.height = clamp_threads(s.height);
+    s.depth = clamp_threads(s.depth);
+    return s;
+}
+
+static int is_size_encoding(const char *types)       /* "{?=QQQ}16@0:8" 或 "{MTLSize=QQQ}16@0:8" 等 */
+{
+    const char *eq = types && types[0] == '{' ? strchr(types, '=') : 0;
+    return eq && !strncmp(eq, "=QQQ}", 5) && !strcmp(eq + 5, "16@0:8");
+}
+
+static void clamp_public_limits(Class cls)
+{
+    Method m = class_getInstanceMethod(cls, sel_registerName("maxThreadgroupMemoryLength"));
+    if (m && !strcmp(method_getTypeEncoding(m), "Q16@0:8")) {
+        tg_memory_orig = method_getImplementation(m);
+        class_replaceMethod(cls, method_getName(m), (IMP)max_tg_memory, method_getTypeEncoding(m));
+    }
+    m = class_getInstanceMethod(cls, sel_registerName("maxThreadsPerThreadgroup"));
+    if (m && is_size_encoding(method_getTypeEncoding(m))) {
+        threads_orig = method_getImplementation(m);
+        class_replaceMethod(cls, method_getName(m), (IMP)max_threads, method_getTypeEncoding(m));
+    }
+}
 
 static const struct { const char *sel; IMP imp; const char *types; } METHODS[] = {
     {"isDepth24Stencil8PixelFormatSupported", (IMP)no, "B16@0:8"},
@@ -256,6 +305,7 @@ __attribute__((constructor)) static void refract_agx_shim(void)
         if (m)
             class_replaceMethod(cls, method_getName(m), LIMITS[i].imp, method_getTypeEncoding(m));
     }
+    clamp_public_limits(cls);
     static const struct { const char *sel; IMP imp; IMP *orig; } HOOKS[] = {
         {"newTextureWithDescriptor:", (IMP)new_texture, &new_texture_orig},
         {"allocBufferSubDataWithLength:options:alignment:heapIndex:bufferIndex:bufferOffset:", (IMP)sub_data, &sub_data_orig},

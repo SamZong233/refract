@@ -53,14 +53,22 @@ def _text(kernel):
 def locate(kernel):
     """返回 hook/back/done/cmp_reg/table/table_end/entries/refs。"""
     s = kernel.data.find(PANIC)
+    if s < 0 or kernel.data.find(PANIC, s + 1) >= 0:
+        raise ValueError(f"{PANIC!r} 不存在或不唯一")
     seg = next(g for g in kernel.segs if g["fo"] <= s < g["fo"] + g["fs"])
     panic = seg["vm"] + s - seg["fo"]
     base, raw = _text(kernel)
     word = lambda va: struct.unpack_from("<I", raw, va - base)[0]
-    site = text_refs(kernel, panic)[0]
-    hook = next(pc for pc in range(site, site + 0x40, 4)
-                if (word(pc) & 0xffe0ffff) == 0x6b00013f and word(pc + 4) == 0x540000a1
-                and word(pc + 8) == 0x52800029 and word(pc + 12) == 0xf90017e9)
+    # 每处引用都试，特征（cmp w9, wN; b.ne; mov w9, #1; str x9, [sp, #0x28]）必须恰好命中一处
+    found = []
+    for site in text_refs(kernel, panic):
+        hooks = [pc for pc in range(site, site + 0x40, 4)
+                 if (word(pc) & 0xffe0ffff) == 0x6b00013f and word(pc + 4) == 0x540000a1
+                 and word(pc + 8) == 0x52800029 and word(pc + 12) == 0xf90017e9]
+        found += [(site, pc) for pc in hooks]
+    if len(found) != 1:
+        raise ValueError(f"handle_uncategorized EL0 分支定位到 {len(found)} 处")
+    site, hook = found[0]
     done = next(pc for pc in range(site, site - 0x200, -4) if word(pc) == LDUR_CANARY)
     table_sec = next(sec for g in kernel.segs for sec in g["sections"]
                      if g["name"] == "__TEXT" and sec["name"] == "__copyio_vectors")

@@ -23,9 +23,17 @@ def ensure_path():
     ]
     current = os.environ.get("PATH", "").split(os.pathsep)
     prepend = []
+    from . import vendor
     for directory in directories:
         if not directory.is_dir():
             continue
+        # 放进 PATH 之前核对 tools/vendor 里的预编译二进制（ldid 等以 root 运行）
+        for item in sorted(directory.iterdir()) if directory.is_relative_to(vendor.VENDOR) else ():
+            if item.is_file() and os.access(item, os.X_OK):
+                try:
+                    vendor.verify(item)
+                except vendor.VendorError as exc:
+                    raise SystemExit(str(exc))
         text = str(directory)
         if text not in current and text not in prepend:
             prepend.append(text)

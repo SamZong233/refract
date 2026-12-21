@@ -13,6 +13,10 @@
   overrides     None，或 {施主地址: 目标地址}，优先级高于 transplant/core 的映射；
                 core 报告 unresolved/ambiguous 的外部地址若不在 overrides 里则直接 ValueError
   drop_libraries 从 OSBundleLibraries 去掉的依赖（目标里没有、且只被不会实例化的类用到；引用靠 overrides 补）
+  verified_weak 弱映射白名单（见 check_weak）：短签名 / anchor-gap 命中、同段非符号映射搬移量不一致
+                默认直接 ValueError；只有人工核对过的条目可列进来。
+                {施主地址: 理由} 放行单条弱命中，{(owner, segment): 理由} 放行搬移量不一致，
+                {LEGACY_UNLISTED: 理由} 放行该 bundle 全部弱映射但打 stderr 警告（仅限严格检查前已发布的端口）
   返回 report（可 json 化）：layout / externals / code_references / slots / verify 等
 
 放置规则
@@ -32,6 +36,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import zipfile
 from copy import deepcopy
 from pathlib import Path
@@ -58,19 +63,45 @@ HOST_RULES = {                       # 施主段 -> 目标 host（按顺序尝�
 }
 KERNEL_SECTION_HOSTS = ("__PRELINK_TEXT", "__PLK_TEXT_EXEC", "__PRELINK_DATA", "__PLK_DATA_CONST", "__PRELINK_INFO")
 WEAK_METHODS = ("anchor-gap",)
+LEGACY_UNLISTED = "*legacy-unlisted*"   # verified_weak 键：严格检查引入前已发布端口的整体放行（只警告）
+# 严格检查引入前已发布的 port_*.py 统一传这个：它们的弱映射行（报告 "weak"）还没逐条离线复核，
+# 先放行并在 stderr 警告，不让既有构建坏掉。逐条核对后应换成 {施主地址: 理由, (owner, segment): 理由}。
+LEGACY_WEAK = {LEGACY_UNLISTED: "shipped before strict weak-mapping check; rows not individually re-verified"}
 SPLIT_MIN = 0x1000   # 桩槽余量不小于这个才切分
 MASK = (1 << 64) - 1
 
 
+_donor_ipsw = None   # 可调用对象，返回施主 IPSW 路径（构建时由 KcStep 设成 ctx.ipsw_input("d21")）
+
+
+def set_donor_ipsw(resolve):
+    """resolve: 无参可调用，返回 d21 IPSW 路径。只在 kernel.raw 缓存缺失时才调用，
+    这样 --d21-ipsw 之类的显式输入和 profile 的 build 校验（ctx.ipsw_input）都生效。"""
+    global _donor_ipsw
+    _donor_ipsw = resolve
+
+
 def donor_8plus():
-    """iPhone 8 Plus 16.7.16 的 raw 内核路径（首次从 IPSW 解出并缓存；fat 单架构，KC() 会再缓存 thin）。"""
+    """iPhone 8 Plus 16.7.16 的 raw 内核路径（首次从 IPSW 解出并缓存；fat 单架构，KC() 会再缓存 thin）。
+    先写临时文件再 rename：中途失败不会留下半截 kernel.raw 被下次当缓存用。"""
     raw = DONOR_DIR / "kernel.raw"
     if not raw.exists():
+        ipsw = Path(_donor_ipsw()) if _donor_ipsw else DONOR_IPSW
         DONOR_DIR.mkdir(parents=True, exist_ok=True)
         kc = DONOR_DIR / "KernelCache"
-        with zipfile.ZipFile(DONOR_IPSW) as z, z.open(DONOR_MEMBER) as src, kc.open("wb") as dst:
-            shutil.copyfileobj(src, dst)
-        subprocess.run([str(IMG4), "-i", str(kc), "-o", str(raw)], check=True)
+        kc_tmp, raw_tmp = kc.with_name(kc.name + ".tmp"), raw.with_name(raw.name + ".tmp")
+        try:
+            with zipfile.ZipFile(ipsw) as z, z.open(DONOR_MEMBER) as src, kc_tmp.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            kc_tmp.replace(kc)
+            raw_tmp.unlink(missing_ok=True)
+            subprocess.run([str(IMG4), "-i", str(kc), "-o", str(raw_tmp)], check=True)
+            if not raw_tmp.is_file() or raw_tmp.stat().st_size == 0:
+                raise ValueError(f"img4 没有产出 {raw_tmp}")
+            raw_tmp.replace(raw)
+        finally:
+            kc_tmp.unlink(missing_ok=True)
+            raw_tmp.unlink(missing_ok=True)
     return raw
 
 
@@ -364,9 +395,35 @@ def _layout_target(moved, va):
     return None
 
 
-def build_mapping(donor, target, bundle, overrides, moved=()):
+def _is_weak_row(r):
+    return r.get("method") in WEAK_METHODS or "short signature" in (r.get("note") or "")
+
+
+def check_weak(bundle, weak, verified_weak):
+    """弱映射（短签名 / anchor-gap / 同段搬移量不一致）可能把错配的符号静默写进 KC：
+    不在 verified_weak 里就拒绝。LEGACY_UNLISTED 只给严格检查前已发布的端口用，放行但警告。"""
+    verified = dict(verified_weak or {})
+    left = []
+    for w in weak:
+        key = w["address"] if "address" in w else (w["owner"], w["segment"])
+        if key not in verified:
+            left.append(w)
+    if not left:
+        return []
+    lines = ["  %#x %s %s %s" % (w["address"], w.get("method"), (w.get("donor_names") or [])[:1], w.get("note") or "")
+             if "address" in w else "  %s %s 搬移量不一致 %s" % (w["owner"], w["segment"], w["deltas"])
+             for w in left]
+    if LEGACY_UNLISTED in verified:
+        print(f"WARNING: {bundle}: {len(left)} 条弱映射未逐条核对，按 LEGACY_UNLISTED 放行"
+              f"（{verified[LEGACY_UNLISTED]}）:\n" + "\n".join(lines), file=sys.stderr)
+        return left
+    raise ValueError(f"{bundle}: 弱映射未经核对（核对后把键加进 verified_weak）:\n" + "\n".join(lines))
+
+
+def build_mapping(donor, target, bundle, overrides, moved=(), verified_weak=None):
     """返回 (resolver 行, 懒解析函数)。无法解析或有歧义且不在 overrides 里 -> ValueError。
-    moved：本次构建里已从同一施主移植的段（transplant_kext 报告的 layout），落在里面的地址按布局映射。"""
+    moved：本次构建里已从同一施主移植的段（transplant_kext 报告的 layout），落在里面的地址按布局映射。
+    弱映射不在 verified_weak 里 -> ValueError（见 check_weak；overrides 里的地址不算弱映射）。"""
     overrides = {int(k): int(v) for k, v in (overrides or {}).items()}
     for va in imports(donor, bundle)[0]:
         hit = _layout_target(moved, va)
@@ -396,7 +453,7 @@ def build_mapping(donor, target, bundle, overrides, moved=()):
     if bad:
         raise ValueError("无法映射的外部地址（给 overrides 补）:\n" + "\n".join(
             "  %#x %s %s %s" % (r["address"], r["method"], r["donor_names"][:1], r.get("note") or "") for r in bad))
-    weak = [r for r in rows if r["method"] in WEAK_METHODS or r.get("note", "") and "short signature" in (r.get("note") or "")]
+    weak = [r for r in rows if r["method"] != "override" and _is_weak_row(r)]
 
     def lazy(va):
         if va in table:
@@ -415,15 +472,20 @@ def build_mapping(donor, target, bundle, overrides, moved=()):
                 r.update(method="section-offset", target=hit)
         if r["target"] is None or r["method"] in ("none", "ambiguous"):
             raise ValueError("重定位遇到未解析外部地址 %#x: %s %s" % (va, r["method"], r.get("note")))
-        rows.append(dict(address=va, kinds={"lazy": 1}, donor_names=donor.names_at(va), **r))
+        row = dict(address=va, kinds={"lazy": 1}, donor_names=donor.names_at(va), **r)
+        if _is_weak_row(row):
+            check_weak(bundle, [row], verified_weak)
+            weak.append(row)
+        rows.append(row)
         table[va] = r["target"]
         return r["target"]
     groups = {}
     for r in rows:
         if r["method"] not in ("symbol", "symbol+off", "override") and r.get("target") and r.get("owner") != KERNEL:
             groups.setdefault((r["owner"], r["segment"]), set()).add(r["target"] - r["address"])
-    # 同一个同名 kext 的同一段里，非符号映射的搬移量应当一致（两边段内布局相同时）；不一致只报告，不拒绝
+    # 同一个同名 kext 的同一段里，非符号映射的搬移量应当一致（两边段内布局相同时）；不一致视为弱映射
     weak += [dict(owner=o, segment=g, deltas=sorted(map(hex, d))) for (o, g), d in groups.items() if len(d) > 1]
+    check_weak(bundle, weak, verified_weak)                  # 报告里的 weak 仍列出全部（含已核对的）
     return rows, weak, lazy, stats
 
 
@@ -499,7 +561,7 @@ def _rewrite_header(donor, target, bundle, buf, pieces, remap):
 
 
 def transplant_kext(target_path, donor_path, bundle, out_path, personalities=None, overrides=None, cache_dir=None,
-                    moved=(), drop_libraries=()):
+                    moved=(), drop_libraries=(), verified_weak=None):
     out_path = Path(out_path)
     cache = cache_dir or out_path.parent / "cache"
     donor, target = KC(donor_path, cache), KC(target_path, cache)
@@ -522,7 +584,7 @@ def transplant_kext(target_path, donor_path, bundle, out_path, personalities=Non
             raise ValueError(f"{bundle}: kmod start/stop {[hex(v) for v in ends]} 不在同一段，切点要重选")
         for p in code:
             p["primary"] = p is home[0]
-    rows, weak, lazy, stats = build_mapping(donor, target, bundle, overrides, moved)
+    rows, weak, lazy, stats = build_mapping(donor, target, bundle, overrides, moved, verified_weak)
 
     def remap(va):
         for p in pieces:

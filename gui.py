@@ -17,7 +17,10 @@ sys.dont_write_bytecode = True                  # 仓库里不留 __pycache__（
 import os
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 import argparse
+import hmac
+import ipaddress
 import json
+import secrets
 import subprocess
 import threading
 import time
@@ -111,9 +114,12 @@ class Runner:
         self.proc = None
         self.started = 0.0          # 本次阶段开始的 epoch 秒；供前端算用时（刷新也准）
         self.lock = threading.Lock()
+        self.start_lock = threading.Lock()
+        self.starting = False       # start() 已接下、子进程还没 Popen 出来：这段时间也算在跑（防双击起两个）
+        self.cancelled = False      # starting 期间按了停止：子进程不再启动
 
     def running(self):
-        return self.proc is not None and self.proc.poll() is None
+        return self.starting or (self.proc is not None and self.proc.poll() is None)
 
     def put(self, s):
         with self.lock:
@@ -131,42 +137,71 @@ class Runner:
         """password：本界面不是 root 时，用 sudo -S 以管理员身份跑这一个阶段。密码只写进 sudo 的
         stdin 一次，不记录、不保留。sudo 的真实用户仍是本进程用户，stop() 照常能终止它。
         on_exit(returncode)：阶段结束后回调（如分区识别成功后允许给新系统分配分区）。"""
-        if self.running():
+        with self.start_lock:           # 检查与占位要原子：两个请求不能同时通过
+            busy = self.running()
+            if not busy:
+                self.starting = True
+                self.cancelled = False
+        if busy:
             self.put("[!] 有阶段正在运行。\n")
             return False
-        self.started = time.time()
-        self.put("\n$ " + ("sudo " if password else "") + " ".join(args) + "\n")
-        if boots_device(args):
-            SERIAL.rotate()
-        threading.Thread(target=self._spawn, args=(args, password, on_exit), daemon=True).start()
+        try:
+            self.started = time.time()
+            self.put("\n$ " + ("sudo " if password else "") + " ".join(args) + "\n")
+            if boots_device(args):
+                SERIAL.rotate()
+            threading.Thread(target=self._spawn, args=(args, password, on_exit), daemon=True).start()
+        except BaseException:
+            # 线程没起来，_spawn 不会复位 starting：这里复位，否则界面一直"正在启动"、再也跑不了
+            with self.start_lock:
+                self.starting = False
+            raise
         return True
 
     def _spawn(self, args, password=None, on_exit=None):
         command = ["sudo", "-S", "-p", "", "--", *args] if password else args
-        try:
-            self.proc = subprocess.Popen(command, cwd=REPO, stdout=subprocess.PIPE,
-                                         stderr=subprocess.STDOUT, bufsize=1, text=True,
-                                         env=dict(os.environ, REFRACT_GUI="1"),
-                                         stdin=subprocess.PIPE if password else subprocess.DEVNULL)
-            if password:
-                self.proc.stdin.write(password + "\n")
-                self.proc.stdin.close()
-        except Exception as e:
-            self.put(f"[ERROR] 启动失败：{e}\n")
-            return
-        for line in self.proc.stdout:
+        # Popen 与 starting 复位放在同一把锁里：stop() 看到的要么是"还没启动"（记下取消），要么是新进程
+        with self.start_lock:
+            try:
+                if self.cancelled:
+                    self.put("[!] 已在启动前停止，阶段没有运行。\n")
+                    return
+                proc = self.proc = subprocess.Popen(command, cwd=REPO, stdout=subprocess.PIPE,
+                                                    stderr=subprocess.STDOUT, bufsize=1, text=True,
+                                                    env=dict(os.environ, REFRACT_GUI="1"),
+                                                    stdin=subprocess.PIPE if password else subprocess.DEVNULL)
+            except Exception as e:
+                self.put(f"[ERROR] 启动失败：{e}\n")
+                return
+            finally:
+                self.starting = False
+        # 之后只用本地的 proc：进程一结束下一次 start() 就可能换掉 self.proc
+        if password:
+            try:
+                proc.stdin.write(password + "\n")
+                proc.stdin.close()
+            except Exception as e:
+                self.put(f"[ERROR] 启动失败：{e}\n")
+        for line in proc.stdout:
             self.put(line)
-        self.proc.wait()
+        proc.wait()
         if on_exit:
             try:
-                on_exit(self.proc.returncode)
+                on_exit(proc.returncode)
             except Exception as e:
                 self.put(f"[!] 阶段收尾回调失败：{e}\n")
-        self.put(f"[*] 阶段结束，退出码 {self.proc.returncode}\n")
+        self.put(f"[*] 阶段结束，退出码 {proc.returncode}\n")
 
     def stop(self):
-        if self.running():
-            self.proc.terminate()
+        with self.start_lock:
+            if self.starting:
+                # 子进程还没 Popen：self.proc 是 None 或上一次已结束的进程，不能拿它 terminate
+                self.cancelled = True
+                self.put("[!] 已请求停止（阶段还没启动，取消启动）。\n")
+                return
+            proc = self.proc
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
             self.put("[!] 已请求停止。\n")
 
 
@@ -872,6 +907,7 @@ input:focus-visible+.sw{outline:2px solid var(--amber);outline-offset:2px}
 
 <script>
 const STAGES=%STAGES%;
+const TOKEN=%TOKEN%;
 const I18N={
  "zh-CN":{
   sysNav:"系统与分区","sys.section":"系统","notice.volAuto":"正在进 ramdisk 读取分区，读完回到卡片确认，再执行{stage}。","notice.volFail":"读取设备分区失败，见控制台。","notice.allocReady":"分区已读取，在卡片上确认后执行{stage}。","notice.needSys":"{stage}要先选系统：在顶部选一个，或新建。","dlg.clean":"会清空所选分区并写入整个系统，其他系统不受影响。","sys.summary":"{id} · System s{sys} · Data s{data} · Data {dp}","sys.draft":"新建 {v}：分区在执行写盘阶段时确认","sys.installed":"已装","sys.planned":"未装","sys.unverified":"待识别","sel.new":"新建 {v}","sel.newGroup":"新建","spec.sys":"系统","alloc.title":"新系统 · {v} 的分区","alloc.titleSys":"{id} 的分区（未装，可改）","alloc.sys":"System 分区","alloc.data":"Data 分区","alloc.dp":"Data 加密","alloc.name":"名稱","alloc.nameHint":"System 卷名，Data 卷為「名稱 - Data」","alloc.name":"名称","alloc.nameHint":"System 卷名，Data 卷为「名称 - Data」","alloc.new":"新建","alloc.place":"安装位置","alloc.placeNew":"新分区","alloc.placeOverwrite":"覆盖 s1s2 安装","alloc.placeTaken":"（s1/s2 已属于 {id}）","alloc.needDonor":"s1 上已不是原机系统，又没有 donor 快照，不能覆盖（刷机后再装）。","alloc.autoDonor":"还没有 donor 快照：第一次写盘时会先从 s1 自动抓取。","alloc.needIdentify":"执行时先进 ramdisk 读取分区，再回到这里确认。","alloc.same":"System 与 Data 不能是同一个分区。","alloc.s1note":"覆盖 s1s2 安装：系统直接占原机 System/Data（s1+s2），原机系统和数据会被清掉，容器里不多出一对卷。","alloc.planned":"已装之前都可以改。","alloc.noneDp":"不加密时 iCloud 备份等功能不可用。","btn.alloc":"确认分区并执行 {name}","btn.draftDry":"演练需要已有系统","boot.stale":"启动包过期","boot.none":"还没有装好的系统。","pw.title":"需要输入密码","pw.note":"「{what}」需要管理员权限，请输入这台 Mac 的登录密码，不会保存。","pw.label":"密码","pw.go":"确定","pw.bad":"密码不对，请重试。","notice.pwCancel":"已取消：{stage} 需要管理员密码。","llbMode.label":"装完后的开机方式","llbMode.keep":"保持现状（不改 LLB）","llbMode.dfu":"开机默认进 DFU（仅 agent 调试用）","llbMode.restore":"正常开机（回原机 iOS 12）","llbMode.hint":"平时保持原版 LLB：睡眠唤醒要靠它。只有 agent 调试需要重启自动回 DFU 时才选默认进 DFU，此时唤醒会直接掉进 DFU。","dlg.llb":"开机方式","diy.run":"运行","diy.clear":"清空","diy.title":"自定义管线","diy.tip":"勾选阶段左上角的方块，组成自定义管线。","diy.hint":"按顺序执行，任一步失败就停。","diy.progress":"自定义管线进行中：第 {n}/{total} 步","diy.padTip":"勾选加入自定义管线","notice.diyStop":"自定义管线在 {stage} 停止（第 {n}/{total} 步），后面的阶段没有执行。","notice.diyDone":"自定义管线 {seq} 全部完成。","notice.diyDraft":"新系统要先单独跑一次写盘阶段确认分区，才能用自定义管线。",
@@ -1078,6 +1114,8 @@ function icon(name){
  return s;
 }
 async function j(u,o){
+ o=o||{};
+ o.headers={...(o.headers||{}),'X-Refract-Token':TOKEN};   // 每次启动随机生成，POST 必须带上
  const r=await fetch(u,o);
  if(!r.ok)throw new Error('HTTP '+r.status);
  return r.json();
@@ -1872,7 +1910,7 @@ $('stop').addEventListener('click',async()=>{
  clearTimeout(stopTimer);
  // 进程可能恰好尚未 spawn，后端不会有回应；超时后允许再点一次
  stopTimer=setTimeout(()=>{state.stopping=false;render()},4000);
- try{await j('/api/stop',{method:'POST'})}
+ try{await j('/api/stop',post({}))}
  catch(e){state.stopping=false;notice('notice.stop',{msg:e.message});render()}
  pull();
 });
@@ -2260,6 +2298,8 @@ def slots_run_args(body):
     # 设备操作走当前选中系统那个版本的 ramdisk（端口随目标）
     if body.get("target") in slots.VERSION_TARGETS.values():
         base += ["--target", body["target"]]
+    if ALLOW_EXPERIMENTAL[0]:
+        base.append("--allow-experimental")    # slots 安装、启动、重建经 refract.py 各阶段时一起带上
     simple = {"snapshot": ["snapshot"], "verify": ["verify"], "rebind": ["rebind-device"], "identify": ["identify"]}
     if action in simple:
         return base + simple[action]
@@ -2276,9 +2316,78 @@ def slots_run_args(body):
     return None
 
 
+# 本地网页的防护：每次启动随机的 token（嵌进页面，POST 必须以 X-Refract-Token 头带回）、
+# 只认 application/json、Origin 必须与 Host 同源；Host 头只认白名单（防 DNS rebinding，见 host_allowed）
+TOKEN = secrets.token_urlsafe(32)
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+WILDCARD_HOSTS = {"0.0.0.0", "::"}
+LISTEN = {"host": "127.0.0.1", "port": 8756}   # main() 按 --host / --port 填写
+ALLOW_EXPERIMENTAL = [False]   # 启动 GUI 时给了 --allow-experimental：各阶段都带上（网页里不能打开）
+
+
+def render_page(device_json):
+    return (PAGE.replace("%STAGES%", json.dumps(STAGES)).replace("%TOKEN%", json.dumps(TOKEN))
+            .replace("%DEVICE%", device_json))
+
+
+def _host_port(value):
+    """Host 头拆成 (小写主机名, 端口或 None)；格式不对返回 None。"""
+    try:
+        u = urlparse("//" + value)
+        return (u.hostname, u.port) if u.hostname else None
+    except ValueError:
+        return None
+
+
+def _is_ip(name):
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+def host_allowed(header):
+    """Host 头白名单（DNS rebinding：恶意域名解析到本机时，浏览器带的 Host 是那个域名）。
+
+    - 回环名（127.0.0.1、localhost、[::1]）一律放行，不比端口：ssh -L 等转发后浏览器看到的端口会变；
+    - 显式 --host 的值：主机名和端口都要对上（Host 头没写端口按 80 算）；
+    - --host 是 0.0.0.0 / :: （监听所有网卡）时，放行端口对得上的 IP 字面量：DNS rebinding 要靠域名，
+      用 IP 直接访问不受影响；要用域名访问，就把 --host 设成那个域名。"""
+    parsed = _host_port((header or "").strip())
+    if not parsed:
+        return False
+    name, port = parsed
+    if name in LOOPBACK_HOSTS:
+        return True
+    listen = LISTEN["host"].strip("[]").lower()
+    if (80 if port is None else port) != LISTEN["port"]:
+        return False
+    if listen in WILDCARD_HOSTS:
+        return _is_ip(name)
+    return name == listen
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    def _host_ok(self):
+        return host_allowed(self.headers.get("Host"))
+
+    def _post_ok(self):
+        """POST 的来源检查：Host、同源 Origin、JSON、token。任何一项不满足都拒绝。"""
+        if not self._host_ok():
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            u = urlparse(origin)
+            if u.scheme != "http" or u.netloc.lower() != (self.headers.get("Host") or "").strip().lower():
+                return False
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return False
+        return hmac.compare_digest(self.headers.get("X-Refract-Token") or "", TOKEN)
 
     def _send(self, code, body, ctype="application/json"):
         if isinstance(body, (dict, list)):
@@ -2291,18 +2400,20 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, {"error": "forbidden host"})
         u = urlparse(self.path)
         if u.path == "/":
             if not EXPLICIT_DEVICE and not RUNNER.running():
                 now = detect_device()
                 if now is None:                                  # 没有设备：收起目标选择和各面板，只留控制台；插上后自动进入
-                    page = PAGE.replace("%STAGES%", json.dumps(STAGES)).replace("%DEVICE%", "null")
+                    page = render_page("null")
                     page = page.replace("</head><body>", NO_DEVICE_STYLE + '</head><body class="nodev">', 1)
                     page = page.replace('<select id="target" autocomplete="off"></select>',
                                         '<select id="target" autocomplete="off"></select><span class="nodevtxt">未连接设备 · No device</span>', 1)
                     return self._send(200, page, "text/html")
                 switch_device(now)                               # 换了一台：进程内切换
-            page = PAGE.replace("%STAGES%", json.dumps(STAGES)).replace("%DEVICE%", json.dumps(targetmod.current()))
+            page = render_page(json.dumps(targetmod.current()))
             return self._send(200, page, "text/html")
         if u.path == "/logo.png":
             with open(os.path.join(REPO, "docs", "assets", "logo.png"), "rb") as f:
@@ -2344,6 +2455,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self._post_ok():
+            return self._send(403, {"error": "forbidden"})
         u = urlparse(self.path)
         if u.path == "/api/stop":
             RUNNER.stop()
@@ -2408,6 +2521,8 @@ class Handler(BaseHTTPRequestHandler):
             a.append("--dry-run")
         if b.get("manual"):
             a.append("--allow-manual")
+        if ALLOW_EXPERIMENTAL[0]:
+            a.append("--allow-experimental")
         if b.get("recreatedb") and b.get("system") and b["stage"] in {"all", "patch-rootfs"}:
             a.append("--recreate-data-b")
         if b.get("noid"):
@@ -2423,11 +2538,19 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8756)
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--host", default=None,
+                    help="默认 127.0.0.1；Host 头只认回环名和这里给的值（0.0.0.0 / :: 时认 IP 直连），仍需页面 token")
+    ap.add_argument("--allow-experimental", action="store_true",
+                    help="允许对 ports 里标为 experimental 的目标跑构建、安装等阶段（传给 refract.py）")
     args = ap.parse_args()
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    ALLOW_EXPERIMENTAL[0] = args.allow_experimental
+    host = args.host or "127.0.0.1"
+    LISTEN.update(host=host, port=args.port)
+    if host not in LOOPBACK_HOSTS:
+        print(f"⚠ 监听在非回环地址 {host}：同一网络里能打开页面的人都能操作设备")
+    srv = ThreadingHTTPServer((host, args.port), Handler)
     SERIAL.start()
-    url = f"http://{args.host}:{args.port}"
+    url = f"http://{'[' + host + ']' if ':' in host else host}:{args.port}"
     print(f"Refract GUI: {url}  (Ctrl-C 退出)")
     try:
         import webbrowser

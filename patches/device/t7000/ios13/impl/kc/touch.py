@@ -54,7 +54,8 @@ def main():
     buf = bytearray(open(sys.argv[1], "rb").read())
     start, end = personality_span(buf)
     for old, new in edits:
-        assert len(old) == len(new)
+        if not (len(old) == len(new)):
+            raise AssertionError('len(old) == len(new)')
         blk = bytes(buf[start:end])
         if blk.count(new) == 1 and blk.count(old) == 0:
             print(f"  already: {new.decode()}")

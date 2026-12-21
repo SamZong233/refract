@@ -1,9 +1,17 @@
 #include <mach/mach.h>
 #include <mach/host_special_ports.h>
 #include <stdio.h>
+#include <unistd.h>
 
+/* Developer diagnostic only: probes whether task_for_pid(0) works on this jailbreak.
+ * It carries task_for_pid-allow, so it is not shipped by default (the overlay only
+ * includes it with REFRACT_JB_INFO=1, installed 0700 root) and refuses non-root callers. */
 int main(void)
 {
+    if (getuid() != 0 || geteuid() != 0) {
+        fprintf(stderr, "refract-jb-info: root only\n");
+        return 2;
+    }
     mach_port_t task = MACH_PORT_NULL;
     kern_return_t kr = task_for_pid(mach_task_self(), 0, &task);
     printf("task_for_pid(0): %s\n", mach_error_string(kr));

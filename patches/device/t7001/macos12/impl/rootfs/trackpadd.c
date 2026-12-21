@@ -126,7 +126,10 @@ static void frame(void) {
     int now[16] = {0}, n = 0;
     for (int i = 0; i < ncontacts && n < SLOTS; i++) {
         if (!value(contacts[i].tip)) continue;
-        int id = value(contacts[i].index) % 15;
+        // 接触 ID 来自外接设备，不可信：负值丢掉这个接触（否则 active/now/last_* 下标越界），其余按 15 取模
+        int raw = value(contacts[i].index);
+        if (raw < 0) continue;
+        unsigned id = (unsigned)raw % 15;
         double nx = (value(contacts[i].x) - x_min) / x_span;
         double ny = 1 - (value(contacts[i].y) - y_min) / y_span;    // 转成上边为原点
         Finger *f = &r.fingers[n++];
@@ -376,6 +379,15 @@ static void watchdog(void) {
     });
 }
 
+// 换源设备（或附着失败）时清掉上一个设备的元素引用：它们靠 source_elements 保活，设备移除后已释放，
+// 新设备缺某个字段（如 confidence）时不能沿用旧指针。
+static void forget_elements(void) {
+    memset(contacts, 0, sizeof contacts);
+    ncontacts = 0;
+    buttons[0] = buttons[1] = NULL;
+    x_min = x_span = y_min = y_span = 0;
+}
+
 static int usage_is(IOHIDElementRef e, uint32_t page, uint32_t usage) {
     return IOHIDElementGetUsagePage(e) == page && IOHIDElementGetUsage(e) == usage;
 }
@@ -384,8 +396,7 @@ static void attached(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef de
     if (source) return;
     CFArrayRef elements = IOHIDDeviceCopyMatchingElements(device, NULL, 0);
     if (!elements) return;
-    ncontacts = 0;
-    buttons[0] = buttons[1] = NULL;
+    forget_elements();
     IOHIDElementRef parents[SLOTS] = {0};
     for (CFIndex i = 0, c = CFArrayGetCount(elements); i < c; i++) {
         IOHIDElementRef e = (IOHIDElementRef)CFArrayGetValueAtIndex(elements, i);
@@ -413,6 +424,7 @@ static void attached(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef de
     }
     if (!ncontacts || x_span <= 0 || y_span <= 0) {
         os_log_error(logger, "触控板元素不全 contacts=%d", ncontacts);
+        forget_elements();
         CFRelease(elements);
         return;
     }
@@ -436,6 +448,8 @@ static void removed(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef dev
     }
     free(cache);
     cache = NULL, cache_n = 0;
+    forget_elements();
+    memset(active, 0, sizeof active);
     CFRelease(source);
     CFRelease(source_elements);
     source = NULL, source_elements = NULL;

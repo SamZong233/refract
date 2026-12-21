@@ -46,7 +46,8 @@ def fix_library(data, cache_base, resolver):
             continue
         stub = sym2stub[symbol]
         disp = stub - addr
-        assert -(1 << 27) <= disp < (1 << 27) and disp % 4 == 0, f'bl 超出范围 @ {addr:#x}'
+        if not (-(1 << 27) <= disp < (1 << 27) and disp % 4 == 0):
+            raise AssertionError(f'bl 超出范围 @ {addr:#x}')
         opcode = 0x94000000 | ((disp >> 2) & 0x03ffffff)
         struct.pack_into('<I', data, foff(addr), opcode)
         fixed += 1
@@ -70,9 +71,11 @@ def main():
         if not source.exists():
             source = V3 / 'libraries' / relative
         image = cache.images.get(library)
-        assert image is not None, f'缓存缺少 {library}'
+        if not (image is not None):
+            raise AssertionError(f'缓存缺少 {library}')
         data, fixed, unresolved = fix_library(source.read_bytes(), image.address, resolver)
-        assert not unresolved, f'{library}: 未解析分支 {unresolved}'
+        if not (not unresolved):
+            raise AssertionError(f'{library}: 未解析分支 {unresolved}')
         destination = OUT / 'libraries' / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)

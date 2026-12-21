@@ -27,8 +27,13 @@ def apfs_fuse_binary():
     candidates = [os.environ.get("REFRACT_APFS_FUSE"),
                   REPO / "tools" / "vendor" / "linux" / platform.machine() / "apfs-fuse",
                   shutil.which("apfs-fuse")]
+    from . import vendor
     for candidate in filter(None, candidates):
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            try:
+                vendor.verify(candidate)     # tools/vendor 自带的要和清单一致（以 root 运行）
+            except vendor.VendorError as exc:
+                raise RuntimeError(str(exc))
             return str(candidate)
     raise RuntimeError("Linux 读取 rootfs DMG 需要 apfs-fuse：运行 tools/setup.py，"
                        "或安装 apfs-fuse / 设置 REFRACT_APFS_FUSE")

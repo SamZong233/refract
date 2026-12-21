@@ -34,7 +34,7 @@ from patches.lib.kernel import Kernel
 
 from .transplant import align
 from .transplant.align import auto_overrides
-from .transplant.apply import donor_8plus, transplant_kext
+from .transplant.apply import LEGACY_WEAK, donor_8plus, transplant_kext
 from .transplant.core import KC
 
 REPO = next(p for p in Path(__file__).resolve().parents if (p / "core" / "target.py").is_file())
@@ -135,7 +135,7 @@ def build(input_path, output_dir):
         overrides, left = auto_overrides(donors[donor], KC(current, cache), bundle)
         reports[bundle] = transplant_kext(current, donor, bundle, out, overrides=overrides,
                                           personalities=PERSONALITIES.get(bundle), cache_dir=cache,
-                                          moved=list(moved) if donor == donor15 else [])
+                                          moved=list(moved) if donor == donor15 else [], verified_weak=LEGACY_WEAK)
         reports[bundle]["auto_overrides"] = {hex(a): hex(b) for a, b in overrides.items()}
         if donor == donor15:
             moved += reports[bundle]["layout"]

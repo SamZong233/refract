@@ -39,14 +39,16 @@ MINMAX = {4: 0xc, 5: 0xb, 6: 0x8, 7: 0x3}                               # smax G
 
 
 def classify(w):
-    if w & 0x3f200c00 == 0x38200000:
+    # LDAPR（o3:opc = 1100、Rs = 11111）也落在 amo 的掩码里，必须先判；amo 只认 o3:opc 0..8
+    # （LDADD..LDUMIN 与 SWP），否则 LDAPR 会被当成 Rs=XZR 的 SWP，读完把内存写零。
+    if w & 0x3ffffc00 == 0x38bfc000:
+        return "ldapr"
+    if w & 0x3f200c00 == 0x38200000 and (w >> 12) & 0xf <= 8:
         return "amo"
     if w & 0x3fa07c00 == 0x08a07c00:
         return "cas"
     if w & 0xbfa07c00 == 0x08207c00:
         return "casp"
-    if w & 0x3ffffc00 == 0x38bfc000:
-        return "ldapr"
     if w & 0x3f200c00 == 0x19000000:
         return "rcpc2"
     return None
@@ -156,3 +158,31 @@ def _casp(w, at, back):
     pc = at + 4 * len(out)
     out.append(0x14000000 | _rel(pc, back, 26, 0))
     return out
+
+
+def _selftest():
+    assert classify(0xf8bfc020) == "ldapr"                  # ldapr x0, [x1]
+    assert classify(0x38bfc020) == "ldapr"                  # ldaprb w0, [x1]
+    assert inplace(0xf8bfc020) == 0xc8dffc20                # -> ldar x0, [x1]
+    assert classify(0xf8a2c020) is None                     # o3:opc = 1100 但 Rs != 31：未分配
+    assert classify(0xf8228020) == "amo"                    # swp x2, x0, [x1]
+    assert classify(0xf8e28020) == "amo"                    # swpal x2, x0, [x1]
+    assert classify(0xf8220020) == "amo"                    # ldadd x2, x0, [x1]
+    assert classify(0xb8e27020) == "amo"                    # lduminal w2, w0, [x1]
+    assert classify(0xc8a27c20) == "cas"                    # cas x2, x0, [x1]
+    assert classify(0xc8e2fc20) == "cas"                    # casal x2, x0, [x1]
+    assert classify(0x48227c20) == "casp"                   # casp x2, x3, x0, x1, [x1]
+    assert inplace(0xf8228020) is None
+    t = trampoline(0xf8228020, 0x1000, 0x2000)              # swp：stlxr 的源是 rs（x2），不是 xzr
+    assert any(x & 0xffe0fc00 == 0xc800fc00 and x & 31 == 2 for x in t)
+    try:
+        trampoline(0xf8bfc020, 0x1000, 0x2000)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ldapr 不该生成跳板")
+
+
+if __name__ == "__main__":
+    _selftest()
+    print("lse selftest ok")

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from patches.lib.kernel import Kernel
 
-from .transplant.apply import donor_8plus, transplant_kext
+from .transplant.apply import LEGACY_WEAK, donor_8plus, transplant_kext
 
 BUNDLE = "com.apple.driver.AppleLMBacklight"
 
@@ -19,7 +19,7 @@ def build(input_path, output_dir):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     out = output_dir / "kernel.port_lmbacklight.raw"
-    report = transplant_kext(input_path, donor_8plus(), BUNDLE, out, cache_dir=output_dir.parent / "transplant-cache")
+    report = transplant_kext(input_path, donor_8plus(), BUNDLE, out, cache_dir=output_dir.parent / "transplant-cache", verified_weak=LEGACY_WEAK)
     report["personality_check"] = personality_check(out)
     (output_dir / "port_lmbacklight.json").write_text(json.dumps(report, indent=1, default=hex))
     return report

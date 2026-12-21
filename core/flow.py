@@ -21,6 +21,14 @@ from .installation import IndependentInstallation, bind_volumes, restore_layout
 from .volume_inventory import inventory, print_inventory
 from .jailbreak_mode import ios_major, selected_mode, manifest_mode, require_backend
 
+# rootfs 整个写完后在断点目录里留的完成标记（不是补丁 id）；volumes / rootfs 开始时随断点一起清掉
+ROOTFS_DONE = "@rootfs-stream-complete"
+
+
+def rootfs_complete(ctx):
+    """这个工作目录对应的 System 上，rootfs 是否完整写完过（中断的写入没有标记）。"""
+    return os.path.isfile(os.path.join(ctx.wk(".checkpoints"), ROOTFS_DONE))
+
 
 class Flow:
     def __init__(self, ctx, selection, allow_manual=False, identity_check=True):
@@ -174,7 +182,8 @@ class Flow:
         if created:
             self.ctx.hook("data_created", *created)
         if slot["system"] in present:
-            wipe_slice(self.ctx, self.rd, slot["system"], encrypted=False)
+            wipe_slice(self.ctx, self.rd, slot["system"], encrypted=False,
+                       on_deleted=lambda: mark(slot["system"]))
         mark(slot["system"])
         change = {}
         if slot["system"] == 1:
@@ -235,15 +244,34 @@ class Flow:
             self.ctx.hook("before_stage", "rootfs")
         self._need_ramdisk()
         if not self.ctx.dry_run:
-            self._clear_checkpoints()
+            # 记"未装"、清断点推迟到第一次以读写方式挂 System 时（见 Ramdisk.mount）：
+            # 写入之前就失败或被取消（准备、donor 门禁、构建改写层…），System 原样未动，现有系统照常能启动
+            self.ctx.before_system_rw = self._system_write_starts
         try:
             if not self.ctx.dry_run:
                 self.ctx.installation.prepare()
             self._run_patches(["stream"])
+            if not self.ctx.dry_run:
+                Path(self._checkpoint_dir(), ROOTFS_DONE).write_text("")
         finally:
+            self.ctx.before_system_rw = None
             if self.ctx.installation:
                 self.ctx.installation.close()
             self.ctx.close_source_mounts()
+
+    def _system_write_starts(self):
+        """rootfs 阶段第一次读写挂载 System（任何写入之前）时调用一次：之前的断点作废；
+        系统记录里它不再是装好的系统（写完之前中断不能仍记为已装）。
+
+        记账失败会让这次挂载连同整个 rootfs 中止，System 不会在记录仍说"已装"时被改写。"""
+        self.ctx.before_system_rw = None          # 只触发一次
+        self._clear_checkpoints()
+        if self.ctx.slot:
+            from . import slots
+            from .slots_cli import state_path
+            sid = self.ctx.slot["id"]
+            slots.mutate(state_path(), lambda s: slots.mark_not_installed(s, sid))
+            log.log(f"开始改写 s{self.ctx.t['mounts']['system_b']}：{sid} 记为未装，写完并打完补丁后再记为已装")
 
     # ============================ patch-rootfs =======================
     def patch_rootfs(self, finalize_only=False):
@@ -696,12 +724,14 @@ class Flow:
         stages += [(None, self._install_with_parts),
                    ("build", lambda: self.build(parts_ready=not self.ctx.dry_run))]
         stages.append(("boot", self.boot))
+        self.done_stages = []        # 已完成的阶段：只有最后的启动失败时，refract.py 仍据此记下已装/启动包
         for name, run_stage in stages:
             if name == "boot" and self.ctx.llb_mode and not self.ctx.dry_run:
                 self._apply_llb_mode()
             if name:
                 log.stage(name)
             run_stage()
+            self.done_stages.append(name or "install")
 
 
 def build_logo(ctx, out):
@@ -769,6 +799,8 @@ def _send_chain_once(ctx, imgs, os_version, irec):
     from . import generation
     if generation.ensure(ctx, irec):
         log.die("这台设备刷过机（NVRAM 里的标记已换新），启动包是按旧 ticket 签的：先进 ramdisk 重新 extract-im4m、安装")
+    if getattr(ctx, "generation_switched", False):
+        log.die("设备代次已切换（连的是另一台同型号设备？），启动包与系统记录属于原来那一代：确认设备后重新运行")
     if imgs.get("logo") and os.path.exists(imgs["logo"]):
         # iBEC：setpicture optmask，地址/大小缺省即刚上传的这张。0x1 刷新屏幕，0x4 按 restore 图处理：
         # 只有带 0x4 时 iBoot 才按设备颜色策略反色（白色机器白底黑苹果），bgcolor 管不到不透明的 logo 图。

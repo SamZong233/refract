@@ -5,12 +5,15 @@ j42d = Apple TV HD（A8，tvOS 16.6 内核），d21 = iPhone 8 Plus（内核驱�
 d20 = iPhone 8（4.7"）已声明但目前没有补丁用它：16 的用户态实际取 d21（见 patches/device/t7000/ios16/impl/rootfs/common.py）。
 n71 = iPhone 6s（4.7"）：13 / 14 的 UI 资源取它，与 iPhone 6 同为 4.7" @2x。
 
-device/t7000 是 A8 通用组（N56 与 N61 共用），device/n61 放 N61 自己的差异，排在最后；同名补丁 id 以后加载的组为准。
+device/t7000 是 A8 通用组（N56 与 N61 共用），device/n61 放 N61 自己的差异，排在最后。
+同名补丁 id 只保留一个：core/patch.py discover() 按（层，文件名）排序取最后一个，文件名相同时才是以后加载的组为准；
+所以 device/n61 里的覆盖补丁要和被覆盖的那个同文件名（如 dt/base.py）。
 """
 
 PORTS = {
     # J96 13.7 内核 + N66 配套；UI 资源取 N71（4.7"，与 iPhone 6 同为 @2x）。实验性：无 N61/N71 IPSW，未构建、未上机
     "ios13": {
+        "experimental": True,           # 未构建、未上机；见 patches/device/n61/experimental.py
         "patch_groups": ["shared", "device/t7000", "device/t7000/ios13", "device/n61"],
         "userland": "j96",
         "ramdisk_port": 2222,
@@ -52,6 +55,7 @@ PORTS = {
 
     # J96 14.8 内核、N66 驱动；UI 资源取 N71。实验性：未构建、未上机
     "ios14": {
+        "experimental": True,           # 未构建、未上机；见 patches/device/n61/experimental.py
         "patch_groups": ["shared", "device/t7000", "device/t7000/ios14", "device/n61"],
         "userland": "j96",
         "workdir": "build/n61-ios14-18H17/current",
@@ -77,6 +81,7 @@ PORTS = {
 
     # J96 15.8.8 用户态 + N66 配套；与 N56 的 15 同一套补丁，机型差异由补丁按设备清单自取
     "ios15": {
+        "experimental": True,           # 未构建、未上机；见 patches/device/n61/experimental.py
         "patch_groups": ["shared", "system/ios15", "device/t7000", "device/t7000/ios15", "device/n61"],
         "userland": "j96",
         "hooks": "patches.device.t7000.ios15.hooks",

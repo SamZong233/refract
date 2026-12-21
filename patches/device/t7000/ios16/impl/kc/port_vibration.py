@@ -20,7 +20,7 @@ from patches.device.t7000.impl.kc.j96 import vibration as v15
 from patches.lib.kernel import Kernel
 from patches.device.t7000.impl.kc.vibration.transplant import BUNDLE
 
-from .transplant.apply import transplant_kext
+from .transplant.apply import LEGACY_WEAK, transplant_kext
 
 REPO = next(p for p in Path(__file__).resolve().parents if (p / "core" / "target.py").is_file())
 J96 = REPO / "ipsw/cache/derived/ios15-19H422/j96/kernel.raw"
@@ -134,7 +134,7 @@ def build(input_path, output_dir):
     donor, audit = intermediate(output_dir)
     out = output_dir / "kernel.port_vibration.raw"
     report = transplant_kext(Path(input_path), donor, BUNDLE, out, overrides=_pwm_targets(input_path),
-                             cache_dir=output_dir.parent / "transplant-cache")
+                             cache_dir=output_dir.parent / "transplant-cache", verified_weak=LEGACY_WEAK)
     (output_dir / "port_vibration.json").write_text(json.dumps(dict(intermediate=dict(
         layout=audit["layout"]), transplant=report), indent=1, default=hex))
     return dict(output_kernel=str(out), layout=report["layout"], verify=report["verify"])

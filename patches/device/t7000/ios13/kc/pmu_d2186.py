@@ -27,7 +27,8 @@ class KcPmuD2186(Patch):
         out = transform(ctx, "kc/pmu_d2186.py", art, "pmu")
         data = bytearray(Path(out).read_bytes())
         for offset, before, after in UART_FIFO:
-            assert data[offset:offset + 4] == bytes.fromhex(before), hex(offset)
+            if not (data[offset:offset + 4] == bytes.fromhex(before)):
+                raise AssertionError(hex(offset))
             data[offset:offset + 4] = bytes.fromhex(after)
         Path(out).write_bytes(data)
         return out

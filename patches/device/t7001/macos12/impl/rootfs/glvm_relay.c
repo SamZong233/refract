@@ -62,31 +62,71 @@ static void put(char **out, const char *s, size_t n)
     *out += n;
 }
 
-/* 参数元数据行：!N = !{i32 K, !"air.buffer"|!"air.texture"|!"air.sampler", …, !"air.location_index", i32 L, …}，补 air.arg_name */
+/* 在 [p, end) 处匹配字面量 lit，成功返回其后的位置，否则 NULL */
+static const char *eat(const char *p, const char *end, const char *lit)
+{
+    size_t n = strlen(lit);
+    return (size_t)(end - p) >= n && !memcmp(p, lit, n) ? p + n : NULL;
+}
+
+/* 至少一位十进制数字，返回其后的位置（value 非空时给出数值），否则 NULL */
+static const char *eat_number(const char *p, const char *end, long *value)
+{
+    long v = 0;
+    const char *start = p;
+    while (p < end && *p >= '0' && *p <= '9' && p - start < 9)
+        v = v * 10 + (*p++ - '0');
+    if (p == start || (p < end && *p >= '0' && *p <= '9'))
+        return NULL;
+    if (value)
+        *value = v;
+    return p;
+}
+
+/* 行内是否有完整的元素 , !"<name>"（前面是逗号，后面是逗号或 }）：只认整个元素，不认前缀/子串 */
+static const char *find_element(const char *line, const char *end, const char *name)
+{
+    char token[64];
+    int len = snprintf(token, sizeof token, ", !\"%s\"", name);
+    if (len <= 0 || (size_t)len >= sizeof token)
+        return NULL;
+    for (const char *p = line; (p = memmem(p, (size_t)(end - p), token, (size_t)len)); p++) {
+        const char *after = p + len;
+        if (after < end && (*after == ',' || *after == '}'))
+            return after;
+    }
+    return NULL;
+}
+
+/* 参数元数据行：!N = !{i32 K, !"air.buffer"|!"air.texture"|!"air.sampler", …, !"air.location_index", i32 L, …}，补 air.arg_name。
+ * 逐个记号核对：行首 !<数字> = !{i32 <数字>, 紧跟种类元素，结尾是 }；位置号是完整的十进制数。 */
 static void name_argument(const char *line, size_t n, char stage, char **out)
 {
-    const char *kind = NULL, *end, *index;
+    const char *end = line + n, *p, *kind = NULL, *index;
     char name[64], add[96];
-    int location, len;
+    long location;
+    int len;
 
-    if (n < 4 || line[0] != '!' || memmem(line, n, "air.arg_name", 12)) {
-        put(out, line, n);
-        return;
-    }
-    if (memmem(line, n, "!\"air.buffer\"", 13))
+    p = eat(line, end, "!");
+    p = p ? eat_number(p, end, NULL) : NULL;
+    p = p ? eat(p, end, " = !{i32 ") : NULL;
+    p = p ? eat_number(p, end, NULL) : NULL;
+    if (p && eat(p, end, ", !\"air.buffer\","))
         kind = "buffer";
-    else if (memmem(line, n, "!\"air.texture\"", 14))
+    else if (p && eat(p, end, ", !\"air.texture\","))
         kind = "tex";
-    else if (memmem(line, n, "!\"air.sampler\"", 14))
+    else if (p && eat(p, end, ", !\"air.sampler\","))
         kind = "smp";
-    index = memmem(line, n, "!\"air.location_index\", i32 ", 27);
-    for (end = line + n; end > line && end[-1] != '}'; end--)
-        ;
-    if (!kind || !index || end == line) {
+    if (!kind || end[-1] != '}' || find_element(line, end, "air.arg_name")) {
         put(out, line, n);
         return;
     }
-    location = atoi(index + 27);
+    index = find_element(line, end, "air.location_index");
+    index = index ? eat(index, end, ", i32 ") : NULL;
+    if (!index || !eat_number(index, end, &location)) {
+        put(out, line, n);
+        return;
+    }
     if (!strcmp(kind, "buffer")) {
         if (location != 0) {                                  /* 固定功能的状态缓冲（如 12）不改 */
             put(out, line, n);
@@ -94,12 +134,17 @@ static void name_argument(const char *line, size_t n, char stage, char **out)
         }
         snprintf(name, sizeof name, "%cs_uniform_buffer", stage);
     } else {
-        snprintf(name, sizeof name, "%cs_%s_%d", stage, kind, location);
+        snprintf(name, sizeof name, "%cs_%s_%ld", stage, kind, location);
     }
-    put(out, line, (size_t)(end - 1 - line));
-    len = snprintf(add, sizeof add, ", !\"air.arg_name\", !\"%s\"", name);
+    put(out, line, n - 1);                                    /* 去掉结尾的 } */
+    len = snprintf(add, sizeof add, ", !\"air.arg_name\", !\"%s\"}", name);
     put(out, add, (size_t)len);
-    put(out, end - 1, (size_t)(line + n - (end - 1)));
+}
+
+/* 模块是否是片元着色器：命名元数据 !air.fragment 在行首定义 */
+static int is_fragment(const char *text)
+{
+    return !strncmp(text, "!air.fragment = ", 16) || strstr(text, "\n!air.fragment = ") != NULL;
 }
 
 static void *adapt(void *context, void *module)
@@ -111,16 +156,29 @@ static void *adapt(void *context, void *module)
     if (!module || !print_module || !parse_ir || !memory_buffer)
         return module;
     text = print_module(module);
+    if (!text)
+        return module;
     length = strlen(text);
-    stage = strstr(text, "!air.fragment") ? 'f' : 'v';
-    out = malloc(length * 2 + 4096);
+    stage = is_fragment(text) ? 'f' : 'v';
+    out = malloc(length * 2 + 4096);                          /* 每行最多加一个 arg_name（比行本身短） */
+    if (!out) {
+        if (dispose_message)
+            dispose_message(text);
+        return module;
+    }
     o = out;
     for (const char *p = text; *p;) {
         const char *newline = strchr(p, '\n');
         size_t n = newline ? (size_t)(newline - p) : strlen(p);
-        line = malloc(n * 2 + 64);
+        line = malloc(n + 1);                                 /* 只会变短：@"#main" → @__main */
+        if (!line) {
+            free(out);
+            if (dispose_message)
+                dispose_message(text);
+            return module;
+        }
         lo = line;
-        for (size_t i = 0; i < n;) {                          /* @"#main" → @__main */
+        for (size_t i = 0; i < n;) {                          /* @"#main" → @__main（整个带引号的名字，不认前缀） */
             if (i + 8 <= n && !memcmp(p + i, "@\"#main\"", 8)) {
                 put(&lo, "@__main", 7);
                 i += 8;
@@ -128,7 +186,8 @@ static void *adapt(void *context, void *module)
                 *lo++ = p[i++];
             }
         }
-        name_argument(line, (size_t)(lo - line), stage, &o);
+        if (lo > line)
+            name_argument(line, (size_t)(lo - line), stage, &o);
         free(line);
         if (!newline)
             break;
@@ -140,6 +199,8 @@ static void *adapt(void *context, void *module)
         dispose_message(text);
     buffer = memory_buffer(out, (size_t)(o - out), "glvm-relay");   /* 解析会接管 buffer */
     free(out);
+    if (!buffer)
+        return module;
     if (parse_ir(context, buffer, &fresh, &error) || !fresh) {
         if (error && dispose_message)
             dispose_message(error);

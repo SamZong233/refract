@@ -318,7 +318,7 @@ static void semid_ds_kernelto64(struct semid_kernel *in, struct user64_semid_ds 
 {
 	bzero(out, sizeof(*out));
 	out->sem_perm = in->sem_perm;
-	out->sem_base = (int32_t)(uintptr_t)in->sem_base;
+	out->sem_base = 0;              /* 上游给的是内核堆指针低 32 位，用户态用不上，只会泄漏 KASLR 信息 */
 	out->sem_nsems = in->sem_nsems;
 	out->sem_otime = in->sem_otime;
 	out->sem_ctime = in->sem_ctime;
@@ -511,7 +511,8 @@ int refract_semget(proc_t p, struct semget_args *uap, int32_t *retval)
 		}
 	}
 	if (key == IPC_PRIVATE || (semflg & IPC_CREAT)) {
-		if (nsems <= 0 || nsems > S->limit.semmsl) {
+		/* sem_nsems 只有 16 位：semmsl 被 sysctl 调大后 nsems 截断，semtot 却按全值累加，池会被白白吃光 */
+		if (nsems <= 0 || nsems > S->limit.semmsl || nsems > 0xffff) {
 			eval = EINVAL;
 			goto out;
 		}

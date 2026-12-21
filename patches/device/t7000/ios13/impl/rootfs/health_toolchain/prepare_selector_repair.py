@@ -52,7 +52,8 @@ def main():
             payloads[library.lstrip('/')], repairs[library] = OUT / 'libraries' / library.lstrip('/'), patches
     print(f'选择子已处理 {len(libraries)}/50。', flush=True)
     destination = OUT / 'libraries' / LIBRARY
-    assert struct.unpack_from('<I', destination.read_bytes(), 0x107afc)[0] == 0xf9449b01
+    if not (struct.unpack_from('<I', destination.read_bytes(), 0x107afc)[0] == 0xf9449b01):
+        raise AssertionError("struct.unpack_from('<I', destination.read_bytes(), 0x107afc)[0] == 0xf9449b01")
     (OUT / 'trustcache.raw').write_bytes(raw)
     for name in ('images', 'bin'):
         shutil.copytree(BASE / name, OUT / name, dirs_exist_ok=True)

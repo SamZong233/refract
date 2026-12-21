@@ -2,7 +2,7 @@
 csrctl（csr.c）、
 identitysvc（identitysvc.c）、
 macOS 有而 iOS 没编的 sysctl 节点（sysctl_compat.c）、sendfile（sendfile.c）、
-SysV IPC 信号量/消息队列/共享内存（sysv_*.c）、GPU 加速器 macOS→iOS 协议翻译（iogpu_compat.c）、IOMFB swap 记录 0x320→0x318（hooks.S hk_clcd_swap）、
+SysV IPC 信号量/消息队列/共享内存（sysv_*.c）、GPU 加速器 macOS→iOS 协议翻译（iogpu_compat.c；脏区环槽位在 shared client 释放、进程退出/exec 时回收）、IOMFB swap 记录 0x320→0x318（hooks.S hk_clcd_swap）、
 ADBE0 当前数字输出模式：getBlock 块 0x3f 读、setDigitalOutMode 设（hooks.S hk_adbe_getblock/setmode）。
 
 代码放 __PLK_TEXT_EXEC 空闲区，可变状态放 __DATA 段尾（__bss 之后到段末的空闲页内空间）。
@@ -68,6 +68,9 @@ def build(input_path, output_dir, sites):
     for name, (va, old, _) in sites.WORDS.items():
         if _word(kernel, va) != old:
             raise ValueError(f"{name} @ {va:#x} 原指令不符")
+    for name, (va, old) in getattr(sites, "QWORDS", {}).items():   # 只核对的数据（如 vtable 槽），不改
+        if struct.unpack_from("<Q", kernel.data, kernel.offset(va, 8))[0] != old:
+            raise ValueError(f"{name} @ {va:#x} 原值不符")
     sp = sites.SPAWN
     for key in ("next", "done"):
         if _word(kernel, sp[key]) != sp[f"{key}_word"]:
@@ -79,14 +82,19 @@ def build(input_path, output_dir, sites):
                                  HERE / "sendfile.c", HERE / "sysv_ipc.c", HERE / "sysv_sem.c", HERE / "sysv_msg.c",
                                  HERE / "sysv_shm.c", HERE / "iogpu_compat.c", HERE / "hooks.S"], work, defines=sites.DEFINES)
     data_base, room = data_slack(kernel)
+    # refract_audit_startup 首次运行时把 [refract_data_start, refract_data_end) 整体清零（段尾开机内容不保证）
+    symbols.update(refract_data_start=data_base, refract_data_end=data_base)
     code, data_size, _ = kcc.link(objs, 0xfffffff000000000, data_base, symbols)
     if data_size > room:
         raise ValueError(f"可写状态 {data_size:#x} 字节放不进 __DATA 段尾（{room:#x}）")
+    symbols["refract_data_end"] = data_base + data_size
     try:
         base = allocate_prelink(kernel, len(code))
     except ValueError:                      # __PLK_TEXT_EXEC 空隙不够：__hib_text 与 __text 之间的填充
         base = allocate_section_padding(kernel, len(code))
-    code, data_size, labels = kcc.link(objs, base, data_base, symbols)
+    code, size_again, labels = kcc.link(objs, base, data_base, symbols)
+    if size_again != data_size:
+        raise ValueError("两次链接的可写区大小不一致")
     labels = {k.lstrip("_"): v for k, v in labels.items()}
 
     def put(label, word):

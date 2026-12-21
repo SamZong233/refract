@@ -580,7 +580,10 @@ def _create_bag(session, artifacts):
         '; test ! -L ' + KEYBAG + '; test ! -e ' + KEYBAG_RECOVERY +
         '; test ! -L ' + KEYBAG_RECOVERY + '; if [ -d /mnt7/mobile/Library ] || [ -d /mnt7/containers ] || [ -e ' + MARKER +
         ' ]; then echo "refusing to rekey existing userdata" >&2; exit 71; fi; '
-        'mkdir -p /mnt7/keybags; /usr/sbin/chown 0:0 /mnt7/keybags; chmod 700 /mnt7/keybags; mkdir -p ' + REMOTE)
+        'umask 022; mkdir -p /mnt7/keybags; /usr/sbin/chown 0:0 /mnt7/keybags; chmod 700 /mnt7/keybags; '
+        # ramdisk 的 umask 是 0：create_systembag 只信任一路 root 所有、组/其他不可写的目录（C-02）
+        'test ! -L /mnt6/.refract-bootstrap; mkdir -p ' + REMOTE + '; /usr/sbin/chown 0:0 /mnt6/.refract-bootstrap ' + REMOTE +
+        '; chmod 700 /mnt6/.refract-bootstrap ' + REMOTE)
     session.deploy_path(artifacts["helper"], REMOTE + "/create_systembag")
     session.deploy_path(artifacts["framework"], REMOTE + "/MobileKeyBag.preserve-BAG1")
     session.sh(f"chmod 755 {REMOTE}/create_systembag {REMOTE}/MobileKeyBag.preserve-BAG1")

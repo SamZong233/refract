@@ -151,7 +151,8 @@ void refract_sysctl_startup(void)
 	    &S.progressmeterenable, 0, sysctl_handle_int, "I");
 	add(&sysctl__kern_children, "progressmeter", CTLTYPE_INT | CTLFLAG_RW,
 	    &S.progressmeter, 0, sysctl_handle_int, "I");
-	add(&sysctl__kern_children, "hibernatemode", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY,
+	/* 只有 root 能写（powerd/pmset 都是 root）；原来带 CTLFLAG_ANYBODY，任何进程都能改 */
+	add(&sysctl__kern_children, "hibernatemode", CTLTYPE_INT | CTLFLAG_RW,
 	    &S.hibernatemode, 0, sysctl_handle_int, "I");
 	add(&sysctl__kern_children, "hibernatefile", CTLTYPE_STRING | CTLFLAG_RW,
 	    S.hibernatefile, sizeof(S.hibernatefile), sysctl_handle_string, "A");

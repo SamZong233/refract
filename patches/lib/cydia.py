@@ -12,6 +12,9 @@ BASE = "https://assets.checkra.in/loader/ios"
 CORE = f"{BASE}/core/3bda4c4ddb50d7c89eec6260f42f7ba91535de64/strap.tar.lzma"
 CYDIA = f"{BASE}/cydia/0d1e4d2daec4c4b528e918df6c20281d24a90950/cydia.tar.lzma"
 STATUS = f"{BASE}/cydia/0d1e4d2daec4c4b528e918df6c20281d24a90950/cydia.status"
+# TODO(E5): 仓库里还没有 cydia.status 的已知哈希（离线无法取得）。拿到一份可信副本后把 sha256 填进来，
+# 之后就和 ARCHIVES 一样严格校验。在那之前只做格式检查并打印实际哈希，方便核对后固定。
+STATUS_SHA256 = None
 ARCHIVES = (
     (CORE, "d18b3fdd82e3b9f188ccff1a3fcb9a67eb1eda2c42164f109cff0c1973f01708"),
     (CYDIA, "400abcb7cf3586ae6ebbba17eeea2b2b06c35523383fa45c2d7bcad19f6b0712"),
@@ -58,11 +61,20 @@ def install(ctx):
         _, err = consumer.communicate()
         if lzma.wait() or consumer.returncode:
             log.die(f"{archive.name} 解包失败\n{(err or b'').decode(errors='replace')}")
-    status = fetch(STATUS)
-    with status.open("rb") as stream:
-        ssh.sh("cat >> /mnt6/Library/dpkg/status", data=b"\n\n" + stream.read())
+    status = fetch(STATUS, STATUS_SHA256)
+    data = status.read_bytes()
+    check_status(status.name, data)
+    ssh.sh("cat >> /mnt6/Library/dpkg/status", data=b"\n\n" + data)
     ssh.sh(f"touch /mnt6{PENDING}")
     ssh.sync()
+
+
+def check_status(name, data):
+    """追加进 dpkg status 之前的格式检查：没有 NUL、以 Package: 段开头（宽松，只挡明显不是 status 的内容）。"""
+    if STATUS_SHA256 is None:
+        log.warn(f"{name} 没有固定哈希（sha256={hashlib.sha256(data).hexdigest()}），只做格式检查")
+    if b"\0" in data or not data.lstrip().startswith(b"Package:"):
+        log.die(f"{name} 不像 dpkg status（应以 Package: 段开头、不含 NUL），拒绝写入")
 
 
 MACHO_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")

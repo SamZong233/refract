@@ -7,6 +7,7 @@ DAL 插件（camera_plugin.c）；插件跑在用摄像头的 App 里，App 沙�
 守护进程权限 = appleh13camerad 的权限 + AppleH6CamInUserClient。
 """
 import plistlib
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -34,19 +35,23 @@ PLUGIN_INFO = dict(
     # 只在有 A8X ISP 的机器上加载
     CMIOHardwarePlugInLazyLoadingInfo=[dict(IONameMatch="isp,s5l8960x", IOProviderClass="AppleARMIODevice")],
 )
-CLANG = ["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2"]
+# 与 ipados.CLANG_A8 相同（不能 import：ipados 顶层就 import 本模块，循环导入）。A8X 没有 LSE 等 v8.1+ 指令，按 A8 生成代码
+CLANG = ["clang", "-arch", "arm64", "-mcpu=apple-a8", "-mmacosx-version-min=12.0", "-O2"]
 
 
 def build(ipad, mac, root, sign, entitlements):
-    """H6ISP 之外的部件写进 root；sign/entitlements 用 ipados 的。返回 cdhash 列表。"""
+    """H6ISP 之外的部件写进 root；sign/entitlements 用 ipados 的。返回 cdhash 列表。
+    可在已有的层上重跑（ipados._add_camera 增量重编）：旧的守护进程和插件包先删掉。"""
     here = Path(__file__).parent
     (root / CALIBRATION).parent.mkdir(parents=True, exist_ok=True)
     (root / CALIBRATION).write_bytes((ipad / CALIBRATION).read_bytes())
 
     daemon = root / DAEMON
     daemon.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([*CLANG, "-fobjc-arc", *(f for n in ("Foundation", "CoreMedia", "CoreVideo", "IOSurface", "Accelerate")
-                                            for f in ("-framework", n)),
+    daemon.unlink(missing_ok=True)
+    subprocess.run([*CLANG, "-fobjc-arc", *(f for n in ("Foundation", "CoreMedia", "CoreVideo", "IOSurface", "Accelerate",
+                                                      "Security")
+                                            for f in ("-framework", n)), "-lbsm",   # 来访者校验：SecTask、audit_token_to_*
                     str(here / "appleh6camerad.m"), "-o", str(daemon)], check=True)
     rights = plistlib.loads(entitlements(mac / H13_DAEMON))
     rights["com.apple.security.iokit-user-client-class"].append(H6_USER_CLIENT)
@@ -55,6 +60,7 @@ def build(ipad, mac, root, sign, entitlements):
     (root / LAUNCHD).parent.mkdir(parents=True, exist_ok=True)
     (root / LAUNCHD).write_bytes(plistlib.dumps(LAUNCHD_PLIST))
 
+    shutil.rmtree(root / PLUGIN, ignore_errors=True)
     contents = root / PLUGIN / "Contents"
     (contents / "MacOS").mkdir(parents=True)
     (contents / "Info.plist").write_bytes(plistlib.dumps(PLUGIN_INFO))

@@ -8,7 +8,8 @@
  *     LAZY 语义 = 不置 P_SUGID，凭据变了就 set_security_token。
  *   - suser() 不记 p_acflag；MAC 钩子宿主没有，略。
  *   - 默认会话就是宿主内核里的 audit_default_se（aia 后跟 refcnt/procnt，布局相同）。
- * 全部可变状态放在 G 里（链接到 __DATA 段尾空闲区，开机内容不保证，启动钩子里清零）。
+ * 全部可变状态放在 G 里（链接到 __DATA 段尾空闲区，开机内容不保证；启动钩子里按 magic 判断首次，
+ * 把整个可写区——包括其它文件的 .bss——一起清零）。
  */
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
@@ -366,16 +367,43 @@ static inline uint32_t audit_session_hash(au_asid_t asid)
 	return a;
 }
 
+/*
+ * 只给还活着的会话加引用：计数已降到 0 的会话正等写锁被 audit_session_remove 摘除，
+ * 不能被 find 从 0 复活（否则复活者再降到 0 会第二次进 remove，第一次已经 kfree：UAF）。
+ * 这样 1->0 只发生一次，remove 只有一个调用者。
+ */
+static bool audit_ref_session_live(au_sentry_t *se)
+{
+	long n = __atomic_load_n(&se->se_refcnt, __ATOMIC_RELAXED);
+	do {
+		if (n <= 0) {
+			return false;
+		}
+	} while (!__atomic_compare_exchange_n(&se->se_refcnt, &n, n + 1, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+	return true;
+}
+
 static au_sentry_t *audit_session_find(au_asid_t asid)
 {
 	au_sentry_t *found_se;
 	for (found_se = G.bucket[HASH_ASID(asid)].lh_first; found_se; found_se = found_se->se_link.le_next) {
-		if (found_se->se_asid == asid) {
-			audit_ref_session(found_se);
+		if (found_se->se_asid == asid && audit_ref_session_live(found_se)) {
 			return found_se;
 		}
 	}
 	return NULL;
+}
+
+/* 表里是否已有这个 asid（含正在摘除的）；不加引用，调用方持读锁或写锁 */
+static bool audit_session_asid_in_use(au_asid_t asid)
+{
+	au_sentry_t *found_se;
+	for (found_se = G.bucket[HASH_ASID(asid)].lh_first; found_se; found_se = found_se->se_link.le_next) {
+		if (found_se->se_asid == asid) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static void audit_session_remove(au_sentry_t *se)
@@ -470,15 +498,10 @@ static auditinfo_addr_t *audit_session_new(auditinfo_addr_t *new_aia_p, auditinf
 	se = kalloc_data(sizeof(*se), Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	AUDIT_SENTRY_WLOCK();
 	if (new_asid == AU_ASSIGN_ASID) {
-		for (;;) {
+		/* 不能 find + unref：持写锁时 unref 降到 0 会进 audit_session_remove 再拿写锁，自锁 */
+		do {
 			new_asid = (au_asid_t)audit_session_nextid();
-			found_se = audit_session_find(new_asid);
-			if (found_se != NULL) {
-				audit_unref_session(found_se);
-			} else {
-				break;
-			}
-		}
+		} while (audit_session_asid_in_use(new_asid));
 	} else if ((found_se = audit_session_find(new_asid)) != NULL) {
 		int updated = audit_update_sentry(found_se, new_aia_p);
 		AUDIT_SENTRY_WUNLOCK();
@@ -1253,8 +1276,8 @@ static int audit_sdev_ioctl(dev_t dev, unsigned long cmd, char *data, int flag, 
 		*(uint32_t *)data = asdev->asdev_qlimit;
 		break;
 	case AUDITSDEV_SET_QLIMIT:
-		/* 照搬上游判断（|| 恒真，保持与 macOS 行为一致） */
-		if (*(uint32_t *)data >= AUDIT_SDEV_QLIMIT_MIN || *(uint32_t *)data <= AUDIT_SDEV_QLIMIT_MAX) {
+		/* 上游这里写成 ||（恒真），任何能打开设备的进程都能把队列上限设成 2^32-1 吃光内核内存；按本意用 && */
+		if (*(uint32_t *)data >= AUDIT_SDEV_QLIMIT_MIN && *(uint32_t *)data <= AUDIT_SDEV_QLIMIT_MAX) {
 			asdev->asdev_qlimit = *(uint32_t *)data;
 		} else {
 			error = EINVAL;
@@ -1519,6 +1542,8 @@ static void audit_session_event(int event, auditinfo_addr_t *aia_p)
 extern void refract_sysctl_startup(void);
 extern void refract_sysv_startup(void);
 extern void refract_iogpu_startup(void);
+/* 整个可写区（各 .c 的 .bss，链接到 __DATA 段尾）的起止，由 build.py 按链接结果给出 */
+extern char refract_data_start[], refract_data_end[];
 void refract_audit_startup(void)
 {
 	struct ikops ops;
@@ -1526,6 +1551,10 @@ void refract_audit_startup(void)
 	if (G.magic == STATE_MAGIC) {
 		return;
 	}
+	/* __DATA 段尾开机内容不保证为零：其它文件的 .bss（refract_sysv、sem/msg/shm/sysctl/bootstate/
+	 * identitysvc/iogpu 的状态指针等）都靠“为零 = 未初始化”判断，这里在一切子系统启动之前整体清零。
+	 * 本函数是第一个碰可写区的入口（ipc_kobject_register_startup，早于 BSD 初始化，单线程）。 */
+	memset(refract_data_start, 0, (size_t)((unsigned long)refract_data_end - (unsigned long)refract_data_start));
 	memset(&G, 0, sizeof(G));
 	G.magic = STATE_MAGIC;
 	memset(&ops, 0, sizeof(ops));

@@ -58,7 +58,6 @@ extern int printf(const char *fmt, ...);
 
 #define ENOENT 2
 #define EIO 5
-#define EPERM 1
 #define EINVAL 22
 #define ENOSPC 28
 #define ENOTSUP 45
@@ -414,8 +413,12 @@ static int store_read(struct store *s)
 // 分发表项签名：IOReturn fn(OSObject *target, void *reference, IOExternalMethodArguments *args)
 #define IN(a, off, T) (*(const T *)((const uint8_t *)(a)->struct_input + (off)))
 
+// 0x0d/0x0e/0x37 只给 root：记录里是盐 + PBKDF2 verifier，任何能开 APFS user client 的进程都能拿去离线猜口令
+// 拒绝时返回标准 IOReturn kIOReturnNotPrivileged，不用 errno（EPERM=1 在 IOKit 调用方看来不是合法错误码）
 IOReturn refract_apfs_record_count(void *target, void *ref, struct args *a)        // 0x37  4 / 8
 {
+    if (kauth_getuid() != 0)
+        return kIOReturnNotPrivileged;
     struct store *s = store_alloc();
     if (!s)
         return ENOSPC;
@@ -433,6 +436,8 @@ IOReturn refract_apfs_record_count(void *target, void *ref, struct args *a)     
 
 IOReturn refract_apfs_record_list(void *target, void *ref, struct args *a)         // 0x0e  8 / 可变
 {
+    if (kauth_getuid() != 0)
+        return kIOReturnNotPrivileged;
     uint32_t index = IN(a, 0, uint32_t), want = IN(a, 4, uint32_t);
     if (!a->struct_output || a->struct_output_size < 8)
         return EINVAL;
@@ -457,6 +462,8 @@ IOReturn refract_apfs_record_list(void *target, void *ref, struct args *a)      
 
 IOReturn refract_apfs_record_get(void *target, void *ref, struct args *a)          // 0x0d  0x18 / 可变
 {
+    if (kauth_getuid() != 0)
+        return kIOReturnNotPrivileged;
     uint32_t index = IN(a, 0, uint32_t);
     const uint8_t *uuid = (const uint8_t *)a->struct_input + 4;
     if (IN(a, 0x14, uint16_t) != TAG_UNLOCK)     // tag 4（口令提示）不存
@@ -484,8 +491,8 @@ IOReturn refract_apfs_record_get(void *target, void *ref, struct args *a)       
 static IOReturn put_from_user(uint32_t index, const uint8_t *uuid, uint64_t ptr, uint64_t len)
 {
     static const uint8_t zero[16];
-    if (kauth_getuid() != 0)
-        return EPERM;
+    if (kauth_getuid() != 0)                     // 写入类选择子同样返回 IOReturn，不用 errno（R-13）
+        return kIOReturnNotPrivileged;
     if (!len || len > RECORD_DATA || !memcmp(uuid, zero, 16))
         return EINVAL;
     uint8_t buf[RECORD_DATA];
@@ -506,7 +513,7 @@ IOReturn refract_apfs_record_add(void *target, void *ref, struct args *a)       
 IOReturn refract_apfs_record_remove(void *target, void *ref, struct args *a)       // 0x11  0x18 / 0
 {
     if (kauth_getuid() != 0)
-        return EPERM;
+        return kIOReturnNotPrivileged;
     if (IN(a, 0x14, uint16_t) != TAG_UNLOCK)
         return ENOENT;
     return store_put(IN(a, 0, uint32_t), (const uint8_t *)a->struct_input + 4, 0, 0);
@@ -528,7 +535,7 @@ IOReturn refract_apfs_vek_state(void *target, void *ref, struct args *a)        
 
 IOReturn refract_apfs_user_protection(void *target, void *ref, struct args *a)     // 0x14  0x30 / 0
 {
-    return kauth_getuid() == 0 ? 0 : EPERM;
+    return kauth_getuid() == 0 ? 0 : kIOReturnNotPrivileged;
 }
 
 IOReturn refract_apfs_crypto_progress(void *target, void *ref, struct args *a)     // 0x12  8 / 可变
@@ -689,18 +696,7 @@ static IOReturn fv_command(uint32_t sel, struct args *a)
             int pw = pv && check_password(&v, f[1].p, f[1].n);
             if (pv) {
                 if (!pw) {
-                    ret = kAKSInvalidCredentials;
-                    {
-                        size_t pl = n >= 2 ? f[1].n : 0;
-                        unsigned hi = 0, nonprint = 0, lastctl = pl && f[1].p[pl - 1] < 0x20;
-                        for (size_t k = 0; k < pl; k++) {
-                            if (f[1].p[k] & 0x80) hi++;
-                            else if (f[1].p[k] < 0x20 || f[1].p[k] == 0x7f) nonprint++;
-                        }
-                        printf("refract-securetoken: 0x4b 口令不符 mode=%lu sc=%u fields=%d pwlen=%lu hi=%u nonprint=%u lastctl=%u veriflen=%lu\n",
-                               a->scalar_input_count >= 3 ? (unsigned long)a->scalar_input[2] : 99UL, (unsigned)a->scalar_input_count, n, (unsigned long)pl, hi, nonprint, lastctl,
-                               n >= 3 ? (unsigned long)f[2].n : 0UL);
-                    }
+                    ret = kAKSInvalidCredentials;   // 不记口令长度/字符类别：内核日志任何人可读，会缩小猜测空间
                 } else {                         // 输出 SEQ{key}，验证流程不解析：给空 OCTET STRING
                     if (out_octets(a, v.hash, 0) && a->struct_output)
                         a->struct_output_size = 0;

@@ -11,6 +11,7 @@
   install <编号> [--keep-data] 安装（建卷、写系统、补丁）并构建启动包
   rebuild <编号>              重建启动包
   boot <编号|12>              启动该系统（启动包与配置不符时先重建）；12 为原机 iOS 12
+  （install / rebuild / boot 遇到实验性目标要加 --allow-experimental，透传给 refract.py 各阶段）
   delete <编号>               删除系统：删掉它的两个卷（s1 只清空）并删除记录与工作目录（需要 ramdisk）
   adopt <版本> <sN> <sM>      认领设备上已装好、没有记录的系统（检查 System 版本，给 Data 写系统标记）
   format <sN>                清空分区内容（受权限与 donor 门禁约束）
@@ -35,6 +36,7 @@ def donor_root():
     return os.environ.get("REFRACT_DONOR_ROOT") or os.path.join(target.generation_dir(), "donors")
 DEVICE_WORK = os.path.join(REPO, "build", "slots")
 TARGET = next(iter(slots.VERSION_TARGETS.values()))   # 设备操作（识别、删除、快照…）用的目标；slots --target 可改
+ALLOW_EXPERIMENTAL = False   # slots --allow-experimental：install / rebuild / boot 调 refract.py 各阶段时透传
 SOURCE_BUILD = target.device(target.current())["native"]["build"]   # 原机 SystemA 的 build
 
 
@@ -115,9 +117,12 @@ def _device_flow(workdir="device", rebind=False):
 
 
 def _patcher(argv):
-    """在本进程里跑 refract.py 的一个阶段。"""
+    """在本进程里跑 refract.py 的一个阶段。给了 slots --allow-experimental 时一并带上（实验性目标的门禁在各阶段里）。"""
     import refract
     from core.log import Die
+    argv = list(argv)
+    if ALLOW_EXPERIMENTAL and "--allow-experimental" not in argv:
+        argv.append("--allow-experimental")
     try:
         return refract.main(argv) or 0
     except Die as exc:
@@ -180,6 +185,12 @@ def _config_from(args, base):
     if args.data_protection:
         config["data_protection"] = args.data_protection
     if args.bootargs is not None:
+        # 先查引号与长度，免得存下一个每个阶段都会被拒的值（必需项合并后的总长在各阶段开始时再查）
+        try:
+            target.split_bootargs(args.bootargs)
+            target.check_bootargs_length(args.bootargs, reserve=target.BOOTARGS_RESERVE, what="自定义 boot-args")
+        except target.BootArgsError as exc:
+            raise slots.SlotError(str(exc))
         config["bootargs"] = args.bootargs
     return config
 
@@ -283,7 +294,8 @@ def cmd_format(args):
     slots.check_format(state, slice_no, donor_ready(state))
     ctx, flow = _device_flow("format")
     try:
-        left = slots_device.wipe_slice(ctx, flow.rd, slice_no, encrypted=_encrypted(state, slice_no))
+        left = slots_device.wipe_slice(ctx, flow.rd, slice_no, encrypted=_encrypted(state, slice_no),
+                                       on_deleted=lambda: _update(lambda s: slots.mark_formatted(s, slice_no)))
     finally:
         flow.close()
     _update(lambda s: slots.mark_formatted(s, slice_no))
@@ -324,19 +336,29 @@ def cmd_delete(args):
     from .apfs import Apfs
     state = _state()
     record = slots.get_system(state, args.id)
-    identified = {int(k) for k in state.get("identified", {})}
-    on_device = record["installed"] or any(n in identified for n in (record["system"], record["data"]))
-    if on_device:
+    # 原机 s1/s2 只有记录内容已不是原机内容时才动（没装过的系统不会清空原机 Data）
+    candidates = slots.slices_on_device(state, args.id)
+    if candidates:
         ctx, flow = _device_flow("device")
         try:
             present = {v[0]: v for v in Apfs(ctx).volumes()}
-            for index, kind in ((record["data"], "data"), (record["system"], "system")):
-                if index not in present:
+            plan = [(index, kind) for index, kind in ((record["data"], "data"), (record["system"], "system"))
+                    if index in present and index in candidates]
+            # 先把所有分区的检查做完，任何一个不通过都不清空/删除任何分区
+            current = _state()
+            ready = donor_ready(current)
+            for index, kind in plan:
+                if index in slots.ORIGINAL_SLICES:
+                    slots.check_format(current, index, ready)
                     continue
+                name = volume_name(present[index])
+                if name != record["names"][kind]:
+                    raise slots.SlotError(f"s{index} 上的卷是 {name}，不是 {record['names'][kind]}；拒绝删除")
+            for index, kind in plan:
                 if index in slots.ORIGINAL_SLICES:
                     # 原机分区不删除，清空并改回原机卷名（覆盖 s1s2 安装时卷名是系统名）
-                    slots.check_format(_state(), index, donor_ready(_state()))
-                    slots_device.wipe_slice(ctx, flow.rd, index)
+                    slots_device.wipe_slice(ctx, flow.rd, index,
+                                            on_deleted=lambda n=index: _update(lambda s: slots.mark_formatted(s, n)))
                     native = slots.NATIVE_NAMES_BY_SLICE[index]
                     if volume_name(next(v for v in Apfs(ctx).volumes() if v[0] == index)) != native:
                         Apfs(ctx).update_superblocks({index: {"name": native}}, write=True)
@@ -344,8 +366,6 @@ def cmd_delete(args):
                     print(f"s{index} 已清空（原机分区不删除）")
                     continue
                 name = volume_name(present[index])
-                if name != record["names"][kind]:
-                    raise slots.SlotError(f"s{index} 上的卷是 {name}，不是 {record['names'][kind]}；拒绝删除")
                 slots_device.delete_slice(ctx, flow.rd, index)
                 _update(lambda s, n=index: slots.mark_formatted(s, n))
                 print(f"s{index}（{name}）已删除")
@@ -453,6 +473,8 @@ def build_parser():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--target", choices=sorted(set(slots.VERSION_TARGETS.values())),
                    help="设备操作（识别、删除、快照等）使用的目标，决定 ramdisk 端口；默认设备的第一个系统")
+    experimental_help = "安装、重建、启动实验性目标的系统（透传给 refract.py 各阶段）"
+    p.add_argument("--allow-experimental", action="store_true", help=experimental_help)
     sub = p.add_subparsers(dest="action", required=True)
     ls = sub.add_parser("list")
     ls.add_argument("--json", action="store_true")
@@ -484,6 +506,10 @@ def build_parser():
     bt = sub.add_parser("boot")
     bt.add_argument("id", help="系统编号，或 12（原机）")
     bt.set_defaults(fn=cmd_boot)
+    for action in (i, rb, bt):
+        # 写在动作后面也认（slots install X --allow-experimental）；SUPPRESS 让没写时不覆盖前面的值
+        action.add_argument("--allow-experimental", action="store_true", default=argparse.SUPPRESS,
+                            help=experimental_help)
     dl = sub.add_parser("delete")
     dl.add_argument("id")
     dl.set_defaults(fn=cmd_delete)
@@ -502,10 +528,11 @@ def build_parser():
 
 
 def main(argv=None):
-    global TARGET
+    global TARGET, ALLOW_EXPERIMENTAL
     args = build_parser().parse_args(argv)
     if args.target:
         TARGET = args.target
+    ALLOW_EXPERIMENTAL = bool(getattr(args, "allow_experimental", False))
     try:
         return args.fn(args)
     except (slots.SlotError, donors.DonorError) as exc:

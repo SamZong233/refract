@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <mach-o/dyld.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -94,7 +95,29 @@ static char **env_with_insert(const char *path, char *const envp[])
 
     char *insert;
     if (existing) {
-        if (asprintf(&insert, INSERT_KEY "=%s:%s", SELF_PATH, existing) < 0)
+        /* 调用者自带的 DYLD_INSERT_LIBRARIES 只保留绝对路径项：相对路径会按子进程（可能更高权限）
+         * 的当前目录解析，等于让任意目录里的同名 dylib 被注入。绝对路径项照旧传下去，不破坏 tweak/调试用法。 */
+        size_t cap = strlen(existing) + 1;
+        char *kept = malloc(cap);
+        if (!kept) return NULL;
+        size_t used = 0;
+        const char *item = existing;
+        while (*item) {
+            const char *end = strchr(item, ':');
+            size_t ilen = end ? (size_t)(end - item) : strlen(item);
+            if (ilen > 0 && item[0] == '/') {
+                if (used) kept[used++] = ':';
+                memcpy(kept + used, item, ilen);
+                used += ilen;
+            }
+            if (!end) break;
+            item = end + 1;
+        }
+        kept[used] = '\0';
+        int rc = used ? asprintf(&insert, INSERT_KEY "=%s:%s", SELF_PATH, kept)
+                      : asprintf(&insert, INSERT_KEY "=%s", SELF_PATH);
+        free(kept);
+        if (rc < 0)
             return NULL;
     } else {
         insert = strdup(INSERT_KEY "=" SELF_PATH);
@@ -172,9 +195,13 @@ static bool tweak_matches(CFDictionaryRef filter)
         if (_NSGetExecutablePath(self, &sz) == 0) {
             const char *base = strrchr(self, '/'); base = base ? base + 1 : self;
             CFStringRef want = CFStringCreateWithCString(NULL, base, kCFStringEncodingUTF8);
-            for (CFIndex i = 0, n = CFArrayGetCount(execs); i < n; i++)
-                if (CFEqual(CFArrayGetValueAtIndex(execs, i), want)) { CFRelease(want); return true; }
-            CFRelease(want);
+            /* 可执行名不是合法 UTF-8 时返回 NULL；CFEqual(x, NULL) 会崩，而本库注入所有进程（C-07）。
+             * 这种进程按"不匹配 Executables"处理，继续看 Bundles。 */
+            if (want) {
+                for (CFIndex i = 0, n = CFArrayGetCount(execs); i < n; i++)
+                    if (CFEqual(CFArrayGetValueAtIndex(execs, i), want)) { CFRelease(want); return true; }
+                CFRelease(want);
+            }
         }
     }
 
@@ -189,12 +216,25 @@ static bool tweak_matches(CFDictionaryRef filter)
     return false;
 }
 
+/* tweak 目录、dylib 与 plist 都必须属 root 且组/其他不可写：本库被注入到所有进程（包括 root 守护进程），
+ * 谁能往 TweakInject 里放文件，谁就能在这些进程里跑代码。dpkg/Sileo 装的 tweak 本来就是 root 所有。 */
+static bool root_owned(const char *path, bool want_dir)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) return false;
+    if (want_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) return false;
+    return st.st_uid == 0 && (st.st_mode & 022) == 0;
+}
+
+#define MAX_PLIST_BYTES (1L << 20)
+
 static CFDictionaryRef read_plist(const char *path)
 {
+    if (!root_owned(path, false)) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    if (n <= 0) { fclose(f); return NULL; }
+    if (n <= 0 || n > MAX_PLIST_BYTES) { fclose(f); return NULL; }
     void *buf = malloc((size_t)n);
     if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return NULL; }
     fclose(f);
@@ -213,8 +253,9 @@ static CFDictionaryRef read_plist(const char *path)
 
 static void load_tweaks(void)
 {
+    if (!root_owned(TWEAK_DIR, true)) return;   /* Data 未挂载、没装 tweak，或目录属主/权限不可信 */
     DIR *dir = opendir(TWEAK_DIR);
-    if (!dir) return;   /* Data 未挂载或没装 tweak */
+    if (!dir) return;
     struct dirent *e;
     while ((e = readdir(dir))) {
         size_t len = strlen(e->d_name);
@@ -223,10 +264,12 @@ static void load_tweaks(void)
         snprintf(dylib, sizeof(dylib), TWEAK_DIR "/%s", e->d_name);
         snprintf(plist, sizeof(plist), TWEAK_DIR "/%.*s.plist", (int)(len - 6), e->d_name);
         CFDictionaryRef root = read_plist(plist);
-        CFDictionaryRef filter = root ? CFDictionaryGetValue(root, CFSTR("Filter")) : NULL;
-        bool match = tweak_matches(filter);
+        CFTypeRef filter = root ? CFDictionaryGetValue(root, CFSTR("Filter")) : NULL;
+        /* Filter 不是字典（坏 plist）就当不匹配：否则 CFDictionaryGetValue 在每个进程里崩 */
+        bool match = filter && CFGetTypeID(filter) == CFDictionaryGetTypeID() &&
+                     tweak_matches((CFDictionaryRef)filter);
         if (root) CFRelease(root);
-        if (match) dlopen(dylib, RTLD_LAZY | RTLD_GLOBAL);
+        if (match && root_owned(dylib, false)) dlopen(dylib, RTLD_LAZY | RTLD_GLOBAL);
     }
     closedir(dir);
 }

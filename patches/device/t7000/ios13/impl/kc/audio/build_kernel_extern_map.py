@@ -78,7 +78,8 @@ CLASS_EVIDENCE = {
 
 def branch_target(kernel, call):
     word = struct.unpack('<I', kernel.read(call, 4))[0]
-    assert word & 0x7c000000 == 0x14000000, hex(call)
+    if not (word & 0x7c000000 == 0x14000000):
+        raise AssertionError(hex(call))
     immediate = word & 0x03ffffff
     if immediate & 0x02000000:
         immediate -= 0x04000000
@@ -110,10 +111,13 @@ def extern_map(paths, symbols):
             previous = entry['existing_mapping']
             after, identity, evidence = int(previous['to'], 16), previous['id'], previous['how']
         for call in entry['call_sites']:
-            assert branch_target(source, int(call, 16)) == before
-        assert any(segment['vm'] <= after < segment['vm'] + segment['fs']
-                   and 'EXEC' in segment['name'] for segment in target.segs)
-        assert disassemble(target, after, 4)
+            if not (branch_target(source, int(call, 16)) == before):
+                raise AssertionError('branch_target(source, int(call, 16)) == before')
+        if not (any(segment['vm'] <= after < segment['vm'] + segment['fs']
+                   and 'EXEC' in segment['name'] for segment in target.segs)):
+            raise AssertionError("any(segment['vm'] <= after < segment['vm'] + segment['fs'] and 'EXEC' in segment['name'] for segment in target.segs)")
+        if not (disassemble(target, after, 4)):
+            raise AssertionError('disassemble(target, after, 4)')
         record = dict(id=identity, to=hex(after), provider=entry['provider'], how=evidence,
                       target_symbols=reverse.get(after, []), call_sites=entry['call_sites'])
         if before in CLASS_EVIDENCE:
@@ -129,8 +133,10 @@ def extern_map(paths, symbols):
         confirmed[entry['target']] = record
     counts = {provider: sum(record['provider'] == provider for record in confirmed.values())
               for provider in ('kernel', 'com.apple.driver.AppleARMPlatform')}
-    assert counts == {'kernel': 32, 'com.apple.driver.AppleARMPlatform': 2}
-    assert confirmed['0xfffffff007cfc4b4']['to'] == '0xfffffff0075f82e4'
+    if not (counts == {'kernel': 32, 'com.apple.driver.AppleARMPlatform': 2}):
+        raise AssertionError("counts == {'kernel': 32, 'com.apple.driver.AppleARMPlatform': 2}")
+    if not (confirmed['0xfffffff007cfc4b4']['to'] == '0xfffffff0075f82e4'):
+        raise AssertionError("confirmed['0xfffffff007cfc4b4']['to'] == '0xfffffff0075f82e4'")
     return dict(source=str(paths['12']), target=str(paths['13']), counts=counts, confirmed=confirmed,
                 map={before: record['to'] for before, record in confirmed.items()}, unresolved=[],
                 iosleep=dict(source='0xfffffff007cfc4b4', target='0xfffffff0075f82e4',

@@ -16,8 +16,10 @@ class Ipados(Patch):
         return files_under(build(ctx)[0])
 
     def apply(self, ctx, art=None):
-        from patches.device.t7001.macos12.impl.rootfs.ipados import build
+        from patches.device.t7001.macos12.impl.rootfs.ipados import OBSOLETE, build
         root, _ = build(ctx)
         ctx.installation.mount_system()
         ctx.ssh.deploy_path(str(root), "/mnt6", uid=0, gid=0)
+        # 早先版本装上去、现在不再产出的文件（如旧的 com.refract.bluetooth-uart.plist）：覆盖层删不掉，这里显式删
+        ctx.ssh.sh("/bin/rm -f " + " ".join(f'"/mnt6/{rel}"' for rel in OBSOLETE))
         ctx.ssh.sync()

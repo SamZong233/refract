@@ -60,13 +60,13 @@ def personality_check(kernel_path, dt_path):
 
 def build(input_path, output_dir, dt_path):
     """dt_path：本次构建的 N56 设备树（dt 层先于 kc 层生成，在工作目录的 DeviceTree.jsonc）。"""
-    from .transplant.apply import transplant_kext
+    from .transplant.apply import LEGACY_WEAK, transplant_kext
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     out = output_dir / "kernel.port_sn2400.raw"
     report = transplant_kext(input_path, DONOR, BUNDLE, out, personalities=None, overrides=OVERRIDES,
-                             cache_dir=output_dir.parent / "transplant-cache")
+                             cache_dir=output_dir.parent / "transplant-cache", verified_weak=LEGACY_WEAK)
     report["personality_check"] = personality_check(out, dt_path)
     report["output_kernel"] = str(out)
     (output_dir / "port_sn2400.json").write_text(json.dumps(report, indent=1, default=hex))

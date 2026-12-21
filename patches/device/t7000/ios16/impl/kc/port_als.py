@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .transplant import align
 from .transplant.align import auto_overrides
-from .transplant.apply import donor_8plus, transplant_kext
+from .transplant.apply import LEGACY_WEAK, donor_8plus, transplant_kext
 from .transplant.core import KC, RefIndex, imports
 
 BUNDLE = "com.apple.driver.AppleEmbeddedLightSensor"
@@ -86,7 +86,7 @@ def build(input_path, output_dir):
     auto, left = auto_overrides(donor, target, BUNDLE)
     spu = spu_overrides(donor, target, left)
     report = transplant_kext(input_path, donor_8plus(), BUNDLE, out, personalities=PERSONALITIES,
-                             overrides={**auto, **spu}, cache_dir=cache, drop_libraries=(SPU,))
+                             overrides={**auto, **spu}, cache_dir=cache, drop_libraries=(SPU,), verified_weak=LEGACY_WEAK)
     entry = KC(out, cache).k.kexts[BUNDLE]
     if entry["IOKitPersonalities"]["AppleCT819"]["IONameMatch"] != MATCH or SPU in entry["OSBundleLibraries"]:
         raise ValueError("输出 plist 不对")

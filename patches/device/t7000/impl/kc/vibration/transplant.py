@@ -116,7 +116,8 @@ def make_header(kernel, pieces, header_size, string_size, const_size, uuid):
     encoded = b''.join(commands)
     header = struct.pack('<IIIIIIII', 0xfeedfacf, 0x100000c, 0, 11, len(commands),
                          len(encoded), 1, 0) + encoded
-    assert len(header) == header_size
+    if not (len(header) == header_size):
+        raise AssertionError('len(header) == header_size')
     return header
 
 
@@ -202,8 +203,10 @@ def build(input_path, output_dir, profile):
     for patch in abi['virtual_call_patches']:
         at = patch['pc'] - CODE_START
         word = struct.unpack_from('<I', code, at)[0]
-        assert word & 0xffc00000 == 0xf9400000
-        assert ((word >> 10) & 0xfff) * 8 == patch['old_offset']
+        if not (word & 0xffc00000 == 0xf9400000):
+            raise AssertionError('word & 0xffc00000 == 0xf9400000')
+        if not (((word >> 10) & 0xfff) * 8 == patch['old_offset']):
+            raise AssertionError("((word >> 10) & 0xfff) * 8 == patch['old_offset']")
         struct.pack_into('<I', code, at, (word & ~(0xfff << 10)) |
                          ((patch['new_offset'] // 8) << 10))
     buffers['__TEXT_EXEC'][:] = code[:SPLIT - CODE_START]

@@ -142,11 +142,28 @@ def default_name(state, version):
         n += 1
 
 
-def may_be_on_device(state, system_id):
-    """设备上可能已有这个系统的卷：装过、最近一次识别里有它的分区、或它的分区被 Refract 清空/建过（s1 不算，原机卷名不改）。"""
+def slices_on_device(state, system_id):
+    """这个系统的哪些分区上可能有它的卷（删除、改名只碰这些）。
+
+    原机分区（s1/s2）永远存在、识别结果与 content 里也总有它们，不能据此判断：
+    只有记录的内容已不是原机内容（被安装流程清空过，或记为这个系统）时才算。
+    其余分区：装过、最近一次识别里有、或被 Refract 清空/建过就算。"""
     record = get_system(state, system_id)
     known = {int(k) for k in state.get("identified", {})} | {int(k) for k in state.get("content", {})}
-    return record["installed"] or bool({record["system"], record["data"]} & known - {1})
+    result = []
+    for n in (record["system"], record["data"]):
+        if n in ORIGINAL_SLICES:
+            content = content_of(state, n)
+            if content != ORIGINAL_CONTENT[str(n)] and owner_of(content) in (None, system_id):
+                result.append(n)
+        elif record["installed"] or n in known:
+            result.append(n)
+    return result
+
+
+def may_be_on_device(state, system_id):
+    """设备上可能已有这个系统的卷：装过，或 slices_on_device 非空。"""
+    return get_system(state, system_id)["installed"] or bool(slices_on_device(state, system_id))
 
 
 def set_name(state, system_id, name):
@@ -405,6 +422,15 @@ def mark_formatted(state, slice_no):
         if slice_no in (record["system"], record["data"]):
             record["installed"] = False
             record["boot"] = None
+    return new
+
+
+def mark_not_installed(state, system_id):
+    """System 正在被重写（rootfs 开始）：系统记为未装，启动包作废。分区内容记录不动。"""
+    get_system(state, system_id)
+    new = _copy(state)
+    new["systems"][system_id]["installed"] = False
+    new["systems"][system_id]["boot"] = None
     return new
 
 

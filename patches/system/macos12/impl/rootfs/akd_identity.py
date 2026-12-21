@@ -50,7 +50,9 @@ def build(ctx):
     dylib.parent.mkdir(parents=True)
     sdk = subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"], check=True, capture_output=True,
                          text=True).stdout.strip()
-    subprocess.run(["clang", "-isysroot", sdk, "-arch", "arm64", "-mmacosx-version-min=12.0", "-O1", "-fobjc-arc",
+    # A8X 没有 LSE、PAC、fp16 运算：按 A8 生成代码（同 t7001 ipados.CLANG_A8；系统层不反向 import 机型层）
+    subprocess.run(["clang", "-isysroot", sdk, "-arch", "arm64", "-mcpu=apple-a8", "-mmacosx-version-min=12.0",
+                    "-O1", "-fobjc-arc",
                     "-dynamiclib", "-install_name", DYLIB_PATH, str(SRC), "-framework", "Foundation",
                     "-o", str(dylib)], check=True)
     dylib.chmod(0o755)

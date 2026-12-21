@@ -97,6 +97,49 @@ def outputs_for(native="n56"):
 OUTPUTS = outputs_for()
 
 
+def cached_build(directory):
+    """extract() 落下的 BuildManifest.plist 里的 ProductBuildVersion；没有或读不了返回 None。"""
+    try:
+        return plistlib.loads((Path(directory) / "BuildManifest.plist").read_bytes()).get("ProductBuildVersion")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+
+
+def cache_ok(source, outputs, builds):
+    """缓存可用：outputs 全在，且 {子目录: build} 里每个目录的 BuildManifest 都是该 build。
+    只看文件存在会把旧 build 的缓存当成当前输入。"""
+    source = Path(source)
+    return (all((source / name).is_file() for name in outputs)
+            and all(cached_build(source / name) == build for name, build in builds.items()))
+
+
+def extract_j42d_kernel(ipsw, directory, build, img4):
+    """tvOS J42d 内核：核对 BuildManifest 的 build，解出 KernelCache/kernel.raw，并留下 BuildManifest 作缓存标记。"""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(ipsw) as z:
+        manifest = plistlib.loads(z.read("BuildManifest.plist"))
+        if manifest.get("ProductBuildVersion") != build:
+            raise ValueError(f"j42d needs {build}, IPSW is {manifest.get('ProductBuildVersion')}")
+        copy_member(z, "kernelcache.release.j42d", directory / "KernelCache")
+    subprocess.run([str(img4), "-i", str(directory / "KernelCache"), "-o", str(directory / "kernel.raw")],
+                   check=True, capture_output=True)
+    (directory / "BuildManifest.plist").write_bytes(plistlib.dumps(manifest))
+
+
+def j42d_cache_ok(directory, build):
+    """J42d 内核缓存可用？标记 build 不符 -> False（重解）；没有标记（旧缓存）-> 警告后照用。"""
+    directory = Path(directory)
+    if not ((directory / "KernelCache").is_file() and (directory / "kernel.raw").is_file()):
+        return False
+    have = cached_build(directory)
+    if have is None:
+        print(f"WARNING: {directory} 没有 BuildManifest.plist，无法核对是否 {build}；"
+              f"如有疑问删掉该目录重新生成", flush=True)
+        return True
+    return have == build
+
+
 def generate(native_src, n66, j96, out, *, build, board="n56ap", native="n56", native_build="16H88"):
     return prepare(Path(out), {native: Path(native_src), "n66": Path(n66), "j96": Path(j96)}, build,
                    board=board, native=native, native_build=native_build)

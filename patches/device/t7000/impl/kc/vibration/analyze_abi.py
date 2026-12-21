@@ -47,9 +47,11 @@ def locate_vtable(kernel, metaclass):
     raw = kernel.read(segment['vm'], segment['fs'])
     needle = struct.pack('<Q', getter)
     at = raw.index(needle)
-    assert raw.find(needle, at + 8) == -1
+    if not (raw.find(needle, at + 8) == -1):
+        raise AssertionError('raw.find(needle, at + 8) == -1')
     address = segment['vm'] + at - 7 * 8
-    assert kernel.read(address - 16, 16) == bytes(16)
+    if not (kernel.read(address - 16, 16) == bytes(16)):
+        raise AssertionError('kernel.read(address - 16, 16) == bytes(16)')
     return address, getter
 
 
@@ -92,17 +94,23 @@ def analyze(input_path=BASELINE, output_dir=None, *, donor_path=DONOR,
     target_pwm = vtable(target, pwm_address)
     iic12 = vtable(donor, 0xfffffff0074d26d0, True)
     target_iic = vtable(target, iic_address)
-    assert len(pwm12) == 181 and len(target_pwm) == 182
-    assert len(iic12) == 173 and len(target_iic) == 174
+    if not (len(pwm12) == 181 and len(target_pwm) == 182):
+        raise AssertionError('len(pwm12) == 181 and len(target_pwm) == 182')
+    if not (len(iic12) == 173 and len(target_iic) == 174):
+        raise AssertionError('len(iic12) == 173 and len(target_iic) == 174')
     symbols_path = Path(symbols_path)
     symbols = json.loads(symbols_path.read_text())
-    assert target_pwm[12] == int(symbols['__ZN9IOService8DispatchE5IORPC'], 16)
-    assert target_iic[12] == target_pwm[12]
-    assert target_iic[13] == int(symbols['__ZN8OSObject4initEv'], 16)
+    if not (target_pwm[12] == int(symbols['__ZN9IOService8DispatchE5IORPC'], 16)):
+        raise AssertionError("target_pwm[12] == int(symbols['__ZN9IOService8DispatchE5IORPC'], 16)")
+    if not (target_iic[12] == target_pwm[12]):
+        raise AssertionError('target_iic[12] == target_pwm[12]')
+    if not (target_iic[13] == int(symbols['__ZN8OSObject4initEv'], 16)):
+        raise AssertionError("target_iic[13] == int(symbols['__ZN8OSObject4initEv'], 16)")
     # The complete shared IOService prefix is identical across these two classes.
     for i in range(168):
         if i not in (0, 1, 7, 64, 81, 82, 86, 103, 117):
-            assert target_iic[i] == target_pwm[i]
+            if not (target_iic[i] == target_pwm[i]):
+                raise AssertionError('target_iic[i] == target_pwm[i]')
     drv12 = vtable(donor, 0xfffffff007628560, True)
     overrides = [dict(old_slot=i, new_slot=i + (i >= 12), method=hex(method))
                  for i, method in enumerate(drv12) if method != pwm12[i]]

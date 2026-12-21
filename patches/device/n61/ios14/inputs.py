@@ -1,5 +1,8 @@
 """N61 的 14.8 构建输入：J96/N66 18H17 + 本机 N61 12.5.8（16H88）硬件输入。"""
+from patches.device.n61 import experimental
 from patches.device.t7000.impl.inputs import generate as generate_inputs, outputs_for
+
+experimental.warn("ios14")
 
 OUTPUTS = outputs_for("n61")
 

@@ -51,11 +51,15 @@ static int cond_holds(uint32_t nzcv, unsigned cond)
     return r;
 }
 
-static uint32_t fcmp_flags(uint16_t a, uint16_t b)
+/* sig：FCMPE/FCCMPE 遇到任何 NaN 都报 IOC；FCMP/FCCMP 只在 sNaN 时报 */
+static uint32_t fcmp_flags(uint8_t *c, uint16_t a, uint16_t b, int sig)
 {
-    float x = h2f(a), y = h2f(b);
-    if (x != x || y != y)
+    if (hnan(a) || hnan(b)) {
+        if (sig || hsnan(a) || hsnan(b))
+            FPSR(c) |= 1;       /* IOC */
         return 0x3u << 28;      /* C V */
+    }
+    float x = h2f(a), y = h2f(b);
     if (x == y)
         return 0x6u << 28;      /* Z C */
     return x < y ? 0x8u << 28 : 0x2u << 28;
@@ -65,6 +69,8 @@ static uint32_t fcmp_flags(uint16_t a, uint16_t b)
 static uint16_t nan_result(uint8_t *c, uint16_t a, uint16_t b, int two)
 {
     uint16_t r;
+    if (hsnan(a) || (two && hsnan(b)))
+        FPSR(c) |= 1;           /* IOC：有的路径没把 sNaN 送进 FCVT，这里补报 */
     if (FPCR(c) & (1u << 25))
         return 0x7e00;
     if (hsnan(a)) r = a;
@@ -72,6 +78,21 @@ static uint16_t nan_result(uint8_t *c, uint16_t a, uint16_t b, int two)
     else if (hnan(a)) r = a;
     else r = b;
     return r | 0x200;
+}
+
+/* FPMulAdd(addend, op1, op2) 的 NaN 处理：FPProcessNaNs3 先按 addend、op1、op2 找 sNaN，再同序找 qNaN；
+ * addend 是 qNaN 且 op1×op2 为 ∞×0 时给默认 NaN。两种情况都报 IOC。有 NaN 时写 *r 并返回 1。 */
+static int fma_nan(uint8_t *c, uint16_t acc, uint16_t a, uint16_t b, uint16_t *r)
+{
+    if (!hnan(acc) && !hnan(a) && !hnan(b))
+        return 0;
+    int inf_zero = (((a & 0x7fff) == 0x7c00) && !(b & 0x7fff)) || (!(a & 0x7fff) && ((b & 0x7fff) == 0x7c00));
+    int snan = hsnan(acc) || hsnan(a) || hsnan(b);
+    uint16_t n = hsnan(acc) ? acc : hsnan(a) ? a : hsnan(b) ? b : hnan(acc) ? acc : hnan(a) ? a : b;
+    if (snan || inf_zero)
+        FPSR(c) |= 1;           /* IOC */
+    *r = ((FPCR(c) & (1u << 25)) || (!snan && inf_zero)) ? 0x7e00 : (n | 0x200);
+    return 1;
 }
 
 static uint16_t minmax(uint8_t *c, unsigned op, uint16_t a, uint16_t b)
@@ -97,7 +118,8 @@ static uint16_t round_int(unsigned rm, float x)
     case 2: return f2h(__builtin_floorf(x));
     case 3: return f2h(__builtin_truncf(x));
     case 4: return f2h(__builtin_roundf(x));
-    default: return f2h(__builtin_rintf(x));
+    case 5: return f2h(__builtin_rintf(x));         /* FRINTX：不精确时报 IXC */
+    default: return f2h(__builtin_nearbyintf(x));   /* FRINTI：当前舍入模式，不报 IXC */
     }
 }
 
@@ -126,10 +148,14 @@ static void wr_v(uint8_t *c, unsigned rd, const uint16_t *r, unsigned lanes)
         d[i] = i < lanes ? r[i] : 0;
 }
 
-static int fcmp_lane(unsigned op, uint16_t a, uint16_t b)     /* 0 EQ 1 GE 2 GT；NaN 一律假 */
+static int fcmp_lane(uint8_t *c, unsigned op, uint16_t a, uint16_t b)     /* 0 EQ 1 GE 2 GT；NaN 一律假 */
 {
+    if (hnan(a) || hnan(b)) {
+        if (op || hsnan(a) || hsnan(b))         /* GE/GT 是信号比较：qNaN 也报 IOC */
+            FPSR(c) |= 1;
+        return 0;
+    }
     float x = h2f(a), y = h2f(b);
-    if (x != x || y != y) return 0;
     return op == 0 ? x == y : op == 1 ? x >= y : x > y;
 }
 
@@ -152,8 +178,8 @@ static int vec_three(uint8_t *c, uint32_t w)
         case 0x0e: case 0x1e: r[i] = minmax(c, 5, x, y); break;          /* FMIN(P) */
         case 0x01: case 0x09: {                                          /* FMLA / FMLS */
             uint16_t acc = lane(c, rd, i), m = op == 0x09 ? x ^ 0x8000 : x;
-            r[i] = (hnan(acc) || nan) ? nan_result(c, hnan(acc) ? acc : m, y, 1)
-                                      : d2h((double)h2f(acc) + (double)h2f(m) * (double)fy);
+            if (!fma_nan(c, acc, m, y, &r[i]))
+                r[i] = d2h((double)h2f(acc) + (double)h2f(m) * (double)fy);
             break;
         }
         case 0x02: case 0x12: r[i] = nan ? nan_result(c, x, y, 1) : f2h(fx + fy); break;   /* FADD(P) */
@@ -168,11 +194,11 @@ static int vec_three(uint8_t *c, uint32_t w)
         case 0x17: r[i] = nan ? nan_result(c, x, y, 1) : f2h(fx / fy); break;              /* FDIV */
         case 0x07: r[i] = nan ? nan_result(c, x, y, 1) : f2h(2.0f - fx * fy); break;       /* FRECPS */
         case 0x0f: r[i] = nan ? nan_result(c, x, y, 1) : f2h((3.0f - fx * fy) / 2.0f); break;   /* FRSQRTS */
-        case 0x04: r[i] = fcmp_lane(0, x, y) ? 0xffff : 0; break;                          /* FCMEQ */
-        case 0x14: r[i] = fcmp_lane(1, x, y) ? 0xffff : 0; break;                          /* FCMGE */
-        case 0x1c: r[i] = fcmp_lane(2, x, y) ? 0xffff : 0; break;                          /* FCMGT */
-        case 0x15: r[i] = fcmp_lane(1, x & 0x7fff, y & 0x7fff) ? 0xffff : 0; break;        /* FACGE */
-        case 0x1d: r[i] = fcmp_lane(2, x & 0x7fff, y & 0x7fff) ? 0xffff : 0; break;        /* FACGT */
+        case 0x04: r[i] = fcmp_lane(c, 0, x, y) ? 0xffff : 0; break;                          /* FCMEQ */
+        case 0x14: r[i] = fcmp_lane(c, 1, x, y) ? 0xffff : 0; break;                          /* FCMGE */
+        case 0x1c: r[i] = fcmp_lane(c, 2, x, y) ? 0xffff : 0; break;                          /* FCMGT */
+        case 0x15: r[i] = fcmp_lane(c, 1, x & 0x7fff, y & 0x7fff) ? 0xffff : 0; break;        /* FACGE */
+        case 0x1d: r[i] = fcmp_lane(c, 2, x & 0x7fff, y & 0x7fff) ? 0xffff : 0; break;        /* FACGT */
         default: return 0;
         }
     }
@@ -198,18 +224,18 @@ static int vec_misc(uint8_t *c, uint32_t w)
         uint16_t a = lane(c, rn, i);
         float x = h2f(a);
         switch (op) {
-        case 0x2c: r[i] = fcmp_lane(2, a, 0) ? 0xffff : 0; break;                  /* FCMGT #0 */
-        case 0x2d: r[i] = fcmp_lane(0, a, 0) ? 0xffff : 0; break;                  /* FCMEQ #0 */
-        case 0x2e: r[i] = fcmp_lane(2, 0, a) ? 0xffff : 0; break;                  /* FCMLT #0 */
-        case 0x6c: r[i] = fcmp_lane(1, a, 0) ? 0xffff : 0; break;                  /* FCMGE #0 */
-        case 0x6d: r[i] = fcmp_lane(1, 0, a) ? 0xffff : 0; break;                  /* FCMLE #0 */
+        case 0x2c: r[i] = fcmp_lane(c, 2, a, 0) ? 0xffff : 0; break;                  /* FCMGT #0 */
+        case 0x2d: r[i] = fcmp_lane(c, 0, a, 0) ? 0xffff : 0; break;                  /* FCMEQ #0 */
+        case 0x2e: r[i] = fcmp_lane(c, 2, 0, a) ? 0xffff : 0; break;                  /* FCMLT #0 */
+        case 0x6c: r[i] = fcmp_lane(c, 1, a, 0) ? 0xffff : 0; break;                  /* FCMGE #0 */
+        case 0x6d: r[i] = fcmp_lane(c, 1, 0, a) ? 0xffff : 0; break;                  /* FCMLE #0 */
         case 0x2f: r[i] = a & 0x7fff; break;                                      /* FABS */
         case 0x6f: r[i] = a ^ 0x8000; break;                                      /* FNEG */
         case 0x7f: r[i] = hnan(a) ? nan_result(c, a, a, 0) : f2h(__builtin_sqrtf(x)); break;      /* FSQRT */
         case 0x3d: r[i] = hnan(a) ? nan_result(c, a, a, 0) : f2h(1.0f / x); break;                /* FRECPE */
         case 0x7d: r[i] = hnan(a) ? nan_result(c, a, a, 0) : f2h(1.0f / __builtin_sqrtf(x)); break;   /* FRSQRTE */
         case 0x18: case 0x19: case 0x38: case 0x39: case 0x58: case 0x59: case 0x79: {             /* FRINT N M P Z A X I */
-            static const unsigned char mode[] = {[0x18] = 0, [0x19] = 2, [0x38] = 1, [0x39] = 3, [0x58] = 4, [0x59] = 5, [0x79] = 5};
+            static const unsigned char mode[] = {[0x18] = 0, [0x19] = 2, [0x38] = 1, [0x39] = 3, [0x58] = 4, [0x59] = 5, [0x79] = 6};
             r[i] = hnan(a) ? nan_result(c, a, a, 0) : round_int(mode[op], x);
             break;
         }
@@ -244,8 +270,8 @@ static int fp16_elem(uint8_t *c, uint32_t w)
         switch (op) {
         case 0x01: case 0x05: {                                          /* FMLA / FMLS */
             uint16_t acc = lane(c, rd, i), m = op == 0x05 ? x ^ 0x8000 : x;
-            r[i] = (hnan(acc) || nan) ? nan_result(c, hnan(acc) ? acc : m, y, 1)
-                                      : d2h((double)h2f(acc) + (double)h2f(m) * (double)fy);
+            if (!fma_nan(c, acc, m, y, &r[i]))
+                r[i] = d2h((double)h2f(acc) + (double)h2f(m) * (double)fy);
             break;
         }
         case 0x09: r[i] = nan ? nan_result(c, x, y, 1) : f2h(h2f(x) * fy); break;        /* FMUL */
@@ -370,12 +396,9 @@ static int emulate(uint8_t *c, uint32_t w)
     if ((w & 0xffc00000) == 0x1fc00000) {               /* FMADD/FMSUB/FNMADD/FNMSUB Hd, Hn, Hm, Ha */
         unsigned ra = w >> 10 & 31, o1 = w >> 21 & 1, o0 = w >> 15 & 1;
         /* 先取反再做 NaN 处理（Arm 伪代码：FNMADD/FNMSUB 取反 addend，FMSUB/FNMADD 取反 op1） */
-        uint16_t acc = rd_h(c, ra) ^ (o1 ? 0x8000 : 0), a = rd_h(c, rn) ^ ((o1 ^ o0) ? 0x8000 : 0), b = rd_h(c, rm);
-        int inf_zero = (((a & 0x7fff) == 0x7c00) && !(b & 0x7fff)) || (!(a & 0x7fff) && ((b & 0x7fff) == 0x7c00));
-        if (hnan(acc) || hnan(a) || hnan(b)) {
-            uint16_t n = hsnan(acc) ? acc : hsnan(a) ? a : hsnan(b) ? b : hnan(acc) ? acc : hnan(a) ? a : b;
-            int dflt = (FPCR(c) & (1u << 25)) || (hnan(acc) && !hsnan(acc) && !hsnan(a) && !hsnan(b) && inf_zero);
-            wr_h(c, rd, dflt ? 0x7e00 : (n | 0x200));
+        uint16_t acc = rd_h(c, ra) ^ (o1 ? 0x8000 : 0), a = rd_h(c, rn) ^ ((o1 ^ o0) ? 0x8000 : 0), b = rd_h(c, rm), n;
+        if (fma_nan(c, acc, a, b, &n)) {
+            wr_h(c, rd, n);
             return 1;
         }
         wr_h(c, rd, d2h((double)h2f(acc) + (double)h2f(a) * (double)h2f(b)));
@@ -399,7 +422,7 @@ static int emulate(uint8_t *c, uint32_t w)
             return 1;
         case 8: case 9: case 10: case 11: case 12: case 14: case 15: {   /* FRINT N P M Z A X I */
             if (hnan(a)) { wr_h(c, rd, nan_result(c, a, a, 0)); return 1; }
-            unsigned rmode = op == 14 || op == 15 ? 5 : op - 8;
+            unsigned rmode = op == 14 ? 5 : op == 15 ? 6 : op - 8;     /* 5 FRINTX，6 FRINTI */
             wr_h(c, rd, round_int(rmode, h2f(a)));
             return 1;
         }
@@ -425,12 +448,12 @@ static int emulate(uint8_t *c, uint32_t w)
     }
     if ((w & 0xffe0fc07) == 0x1ee02000) {               /* FCMP/FCMPE Hn, Hm|#0 */
         uint16_t b = (w & 8) ? 0 : rd_h(c, rm);
-        CPSR(c) = (CPSR(c) & 0x0fffffff) | fcmp_flags(rd_h(c, rn), b);
+        CPSR(c) = (CPSR(c) & 0x0fffffff) | fcmp_flags(c, rd_h(c, rn), b, w >> 4 & 1);     /* bit 4：FCMPE */
         return 1;
     }
     if ((w & 0xffe00c00) == 0x1ee00400) {               /* FCCMP/FCCMPE */
-        uint32_t f = cond_holds(CPSR(c), w >> 12 & 15) ? fcmp_flags(rd_h(c, rn), rd_h(c, rm))
-                                                        : (w & 15) << 28;
+        uint32_t f = cond_holds(CPSR(c), w >> 12 & 15) ? fcmp_flags(c, rd_h(c, rn), rd_h(c, rm), w >> 4 & 1)
+                                                        : (w & 15) << 28;     /* bit 4：FCCMPE */
         CPSR(c) = (CPSR(c) & 0x0fffffff) | f;
         return 1;
     }
@@ -570,7 +593,7 @@ int refract_fp16(uint8_t *ctx, uint32_t insn)
         return crc32(ctx, insn);
     if ((insn & 0xff000000u) == 0xce000000u && sha3(ctx, insn))
         return 1;
-    uint64_t fpcr = FPCR(ctx) & 0x07c00000;            /* AHP DN FZ RMode */
+    uint64_t fpcr = FPCR(ctx) & 0x03c00000;            /* DN FZ RMode；AHP 不透传：FEAT_FP16 运算总按 IEEE 半精度，AHP 只管 FCVT */
     __asm__ volatile("msr fpcr, %0\n msr fpsr, xzr" :: "r"(fpcr));
     int done = emulate(ctx, insn);
     uint64_t fpsr;

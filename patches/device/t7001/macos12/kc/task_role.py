@@ -5,6 +5,12 @@ BACKGROUND/DEFAULT。WindowServer 启动时给自己设 TASK_GRAPHICS_SERVER（�
 returned error 4"），失败后建客户端连接端口用的 MPO_TG_BLOCK_TRACKING 只许 GRAPHICS_SERVER，mach_port_construct
 被拒，所有客户端 SLSNewConnection 失败（loginwindow 退出 → WindowServer 关闭循环）。
 macOS 对 CONTROL/GRAPHICS_SERVER 还要求 task == current_task 且特权，这里没有加这层检查。
+
+已知风险（未修）：任何进程都能把自己设成 CONTROL/GRAPHICS_SERVER，躲开后台节流、抬高调度与 jetsam 之外的
+资源优先级（不是提权，属于资源滥用/拖慢整机）。要收紧得在两处原指令之外插一段代码洞：取调用者凭据的 uid，
+只放行 0 和 _windowserver（88；WindowServer 以 _windowserver 运行，只放 root 会让它连不上客户端、整机起不来），
+其余仍回 KERN_INVALID_ARGUMENT。需要对着 j81 内核反汇编确认这两处附近的寄存器分配，并上机验证 WindowServer、
+loginwindow 正常，所以没有离线改。
 """
 import struct
 

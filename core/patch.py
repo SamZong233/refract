@@ -82,6 +82,10 @@ def discover(target):
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
     _REGISTRY[:] = [cls for cls in _REGISTRY if not cls.versions or version in cls.versions]
+    # 同名补丁 id 以后加载的组为准：按加载顺序（patch_groups 次序）去重后再排序，
+    # 不能靠排序后 _instances 里“最后一个”（那取决于文件名，和组的先后无关）
+    latest = {cls.id: cls for cls in _REGISTRY}
+    _REGISTRY[:] = [cls for cls in _REGISTRY if latest[cls.id] is cls]
     _REGISTRY.sort(key=lambda cls: (cls.layer, cls.__module__.rsplit(".", 1)[-1]))
     return list(_REGISTRY)
 

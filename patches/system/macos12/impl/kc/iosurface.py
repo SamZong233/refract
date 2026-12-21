@@ -16,10 +16,12 @@ from pathlib import Path
 
 from patches.lib.kernel import Kernel
 
+# (旧, 新, 应有的处数；None = 至少一处)。按字节特征改，必须是整个 C 字符串（前一字节是 NUL），
+# 不是的（链接器把短串尾部合并进长串，如 "XIOCoreSurfaceRoot"）报错，不改别的字符串。
 RENAMES = (
-    (b"\0IOAccelerator\0", b"\0IOAccelLegacy"),
-    (b"IOCoreSurfaceRoot\0", b"IOSurfaceRoot"),
-    (b"\0IOAcceleratorES\0", b"\0IOAccelerator"),
+    (b"\0IOAccelerator\0", b"\0IOAccelLegacy", 1),        # 只有移植进来的 IOGraphicsFamily 一份
+    (b"IOCoreSurfaceRoot\0", b"IOSurfaceRoot", None),
+    (b"\0IOAcceleratorES\0", b"\0IOAccelerator", None),
 )
 
 
@@ -29,16 +31,23 @@ def build(input_path, output_dir):
     kernel = Kernel(input_path)
     data = bytearray(kernel.data)
     report = {}
-    for old, new in RENAMES:
+    for old, new, expected in RENAMES:
         new = new.ljust(len(old), b"\0")
-        hits = []
+        found = []
         at = data.find(old)
         while at >= 0:
-            data[at:at + len(old)] = new
-            hits.append(hex(at))
+            found.append(at)
             at = data.find(old, at + len(old))
-        if not hits:
+        if not found:
             raise ValueError(f"没找到 {old!r}")
+        if expected is not None and len(found) != expected:
+            raise ValueError(f"{old!r} 应有 {expected} 处，找到 {len(found)} 处：{[hex(a) for a in found]}")
+        merged = [hex(a) for a in found if old[0] != 0 and a > 0 and data[a - 1] != 0]
+        if merged:
+            raise ValueError(f"{old!r} 在 {merged} 不是独立字符串（前一字节非 NUL），不能原地改")
+        for at in found:
+            data[at:at + len(old)] = new
+        hits = [hex(a) for a in found]
         report[old.strip(b"\0").decode()] = hits
     out = work / "kc.iosurface.raw"
     out.write_bytes(data)

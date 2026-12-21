@@ -1,4 +1,11 @@
-"""Prepare the checkra1n userland overlay for SystemB."""
+"""Prepare the checkra1n userland overlay for SystemB.
+
+USB SSH: dropbear on 127.0.0.1:44 with `-s` (public key only). The client key pair is
+generated once on the host in state/<device>/checkra1n-ssh/ (private key never leaves the
+host); the public key ships as /binpack/etc/refract-authorized_keys and is copied to
+/var/root/.ssh/authorized_keys at boot. Host: `iproxy 2244 44`, then
+`ssh -i state/<device>/checkra1n-ssh/id_<alg> -p 2244 root@127.0.0.1`.
+"""
 import os
 from pathlib import Path
 import plistlib
@@ -42,7 +49,16 @@ fi
 if [ ! -s /private/var/dropbear_rsa_host_key ]; then
     /binpack/usr/bin/dropbearkey -t rsa -f /private/var/dropbear_rsa_host_key || exit 1
 fi
-exec /binpack/usr/sbin/dropbear -F -E -p 127.0.0.1:44 -S /binpack/bin/bash -r /private/var/dropbear_rsa_host_key
+# root key-only login (dropbear -s); public key from /binpack/etc/refract-authorized_keys on System
+mkdir -p /private/var/root/.ssh
+if [ -s /binpack/etc/refract-authorized_keys ]; then
+    cat /binpack/etc/refract-authorized_keys > /private/var/root/.ssh/authorized_keys
+fi
+chown 0:0 /private/var/root /private/var/root/.ssh
+chmod 700 /private/var/root/.ssh
+[ -e /private/var/root/.ssh/authorized_keys ] && chown 0:0 /private/var/root/.ssh/authorized_keys && \
+    chmod 600 /private/var/root/.ssh/authorized_keys
+exec /binpack/usr/sbin/dropbear -F -E -s -p 127.0.0.1:44 -S /binpack/bin/bash -r /private/var/dropbear_rsa_host_key
 """
 
 
@@ -61,12 +77,17 @@ def prepare(ctx):
     script = root / "binpack/refract-init.sh"
     script.write_text(INIT)
     script.chmod(0o755)
-    helper = root / "binpack/usr/bin/refract-jb-info"
-    helper.parent.mkdir(parents=True, exist_ok=True)
-    build_macho(Path(REPO) / "tools/refract-jb-info.c", helper,
-                min_version="13.0", optimize="-Os")
-    run(["codesign", "-s", "-", "-f", "--digest-algorithm=sha1,sha256", "--pagesize", "4096",
-         "--entitlements", str(Path(REPO) / "tools/refract-jb-info.entitlements"), str(helper)])
+    from patches.device.t7000.ios14.impl.rootfs.checkra1n import install_ssh_key
+    install_ssh_key(root, assets)
+    (root / "binpack/usr/bin").mkdir(parents=True, exist_ok=True)
+    if os.environ.get("REFRACT_JB_INFO") == "1":
+        # Developer diagnostic with task_for_pid-allow: not shipped unless asked for; root-only.
+        helper = root / "binpack/usr/bin/refract-jb-info"
+        build_macho(Path(REPO) / "tools/refract-jb-info.c", helper,
+                    min_version="13.0", optimize="-Os")
+        run(["codesign", "-s", "-", "-f", "--digest-algorithm=sha1,sha256", "--pagesize", "4096",
+             "--entitlements", str(Path(REPO) / "tools/refract-jb-info.entitlements"), str(helper)])
+        helper.chmod(0o700)
     bootarg = root / "binpack/usr/bin/refract-bootarg"
     build_macho(Path(REPO) / "tools/refract-bootarg.c", bootarg, min_version="13.0", optimize="-Os")
     run(["codesign", "-s", "-", "-f", "--digest-algorithm=sha1,sha256", "--pagesize", "4096", str(bootarg)])

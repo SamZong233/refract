@@ -15,7 +15,7 @@ from pathlib import Path
 
 from patches.lib.kernel import Kernel
 
-from .transplant.apply import transplant_kext
+from .transplant.apply import LEGACY_WEAK, transplant_kext
 
 BUNDLE = "com.apple.driver.AppleHDQGasGaugeControl"
 from patches.lib.devicetree import load_jsonc
@@ -65,7 +65,7 @@ def build(input_path, output_dir, dt_path):
     output_dir.mkdir(parents=True, exist_ok=True)
     out = output_dir / "kernel.port_hdq.raw"
     report = transplant_kext(input_path, DONOR, BUNDLE, out, overrides=OVERRIDES,
-                             cache_dir=output_dir.parent / "transplant-cache")
+                             cache_dir=output_dir.parent / "transplant-cache", verified_weak=LEGACY_WEAK)
     report["personality_check"] = personality_check(out, dt_path)
     (output_dir / "port_hdq.json").write_text(json.dumps(report, indent=1, default=hex))
     return report

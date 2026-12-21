@@ -23,6 +23,7 @@ volumes 到 boot 的阶段都作用于 --system 指定的系统；--system new:<
 LLB 位置（换成 logo 让设备默认进 DFU / 写回原版）用 refract.py llb status|dfu|restore；
 平时保持原版 LLB（睡眠唤醒要靠它），dfu 只在 agent 调试需要重启自动回 DFU 时用；
 原机 iOS 12 经 DFU 启动用 refract.py slots boot 12。
+ports 里标了 experimental 的目标（从未构建或上机验证过）只能 list / --dry-run，其余阶段要加 --allow-experimental。
 
 示例：
   python3 refract.py slots identify                             # 先识别设备分区
@@ -110,6 +111,8 @@ def build_parser():
     p.add_argument("--llb", choices=("dfu", "restore"), default=None,
                    help="all：装完、启动前设置开机方式：dfu=开机默认进 DFU（仅 agent 调试用，唤醒会掉 DFU），restore=写回原版 LLB（正常开机进 iOS 12）")
     p.add_argument("--allow-manual", action="store_true", help="执行 manual 的 patch")
+    p.add_argument("--allow-experimental", action="store_true",
+                   help="允许构建、安装 ports 里标为 experimental 的目标（从未构建或上机验证过）")
     p.add_argument("--dry-run", action="store_true", help="只演练，不碰设备/不产出")
     p.add_argument("--no-identity-check", action="store_true", help="boot 时不校验设备身份")
     p.add_argument("--safe-mode", action="store_true",
@@ -251,6 +254,14 @@ def make_flow(args):
     if args.target is None:
         args.target = next(iter(slots.VERSION_TARGETS.values()))
     ctx = Context(args.target, workdir=workdir, dry_run=args.dry_run)
+    # 实验性目标：没有 --allow-experimental 时只许 list / --dry-run；要在新建系统记录（commit）之前拦下
+    try:
+        notice = target.experimental_gate(ctx.t, allow=args.allow_experimental,
+                                          readonly=args.stage == "list" or args.dry_run)
+    except target.ExperimentalTarget as exc:
+        log.die(str(exc))
+    if notice:
+        log.warn(notice)
     ctx.allow_data_b_recreate = getattr(args, "recreate_data_b", False) and not getattr(args, "keep_data", False)
     if record:
         config = record["config"]
@@ -265,7 +276,18 @@ def make_flow(args):
         args.bootargs = config.get("bootargs") or None
         args.features = args.with_features = args.without_features = None
     if args.bootargs:
-        ctx.t["bootargs"] = args.bootargs
+        # 自定义值整体替换清单默认值；清单 bootargs_required 里的必需项缺了就补上
+        try:
+            ctx.t["bootargs"], added, overridden, dropped = target.merge_bootargs(
+                args.bootargs, ctx.t.get("bootargs_required", ()))
+        except target.BootArgsError as exc:
+            log.die(str(exc))
+        if dropped:
+            log.warn(f"自定义 boot-args 里有重复的键，只保留最后一次，已去掉：{' '.join(dropped)}")
+        if added:
+            log.log(f"自定义 boot-args 缺必需项，已补上：{' '.join(added)}")
+        for want, have in overridden:
+            log.warn(f"自定义 boot-args 用 {have} 覆盖了必需项 {want}，按用户的值启动")
     if args.safe_mode:
         ctx.t["bootargs"] += " refract_safe=1"
     if args.data_protection:
@@ -345,6 +367,11 @@ def main(argv=None):
     }
     try:
         dispatch[args.stage]()
+    except BaseException:
+        # 代次切换后的记录属于另一代，不能往里记
+        if ctx.slot and not args.dry_run and args.stage == "all" and not getattr(ctx, "generation_switched", False):
+            _record_partial_all(ctx, getattr(flow, "done_stages", ()))
+        raise
     finally:
         flow.close()
     if ctx.slot and not args.dry_run:
@@ -352,14 +379,29 @@ def main(argv=None):
     return 0
 
 
+def _record_partial_all(ctx, done):
+    """all 中途失败（多为最后的启动）：已经完成的安装、构建照样记账，不因启动失败把系统记成未装。"""
+    try:
+        for stage in ("install", "build"):
+            if stage in done:
+                record_stage(ctx, stage)
+    except Exception as exc:
+        log.warn(f"记录已完成的阶段失败：{exc}")
+
+
 def record_stage(ctx, stage):
     """阶段完成后记账：补丁写完即已装；启动包按 boot.json 记下输入哈希。"""
     from core import slots
     from core.slots_cli import state_path, boot_sha
+    from core.flow import rootfs_complete
     sid = ctx.slot["id"]
     if stage in ("patch-rootfs", "install", "all"):
-        slots.mutate(state_path(), lambda st: slots.record_installed(st, sid))
-        log.log(f"{sid} 已记为已装")
+        # rootfs 必须完整写完过（完成标记）才记已装；已记为已装的（早于标记功能装的）只补跑补丁时保持
+        if rootfs_complete(ctx) or slots.load_state(state_path())["systems"][sid]["installed"]:
+            slots.mutate(state_path(), lambda st: slots.record_installed(st, sid))
+            log.log(f"{sid} 已记为已装")
+        else:
+            log.warn(f"{sid} 的 rootfs 没有完整写完（缺完成标记）：不记为已装，先重跑 rootfs 或 install")
     boot_json = ctx.wk("boot.json")
     if stage in ("build", "boot", "all") and os.path.isfile(boot_json):
         with open(boot_json, encoding="utf-8") as stream:

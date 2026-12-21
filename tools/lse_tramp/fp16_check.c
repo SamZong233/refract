@@ -3,7 +3,8 @@
 //                        x0..x30（x18 与 FMOV 用的已死通用寄存器除外）、sp、NZCV、FPSR、v0..v31 全 128 位。
 //   fp16_check time N  ：每次操作的耗时（扣掉框架开销）。
 // Mac 上是真 FP16 指令，A8X 上是内核模拟。FPCR = 0（macOS 默认，FZ16 = 0；跳板以此为前提）。
-// 编译：clang -arch arm64 -O2 -I build/lse_tramp tools/lse_tramp/fp16_check.c build/lse_tramp/fp16.S -o build/lse_tramp/fp16_check
+// 编译：clang -arch arm64 -mcpu=apple-a8 -O2 -I build/lse_tramp tools/lse_tramp/fp16_check.c build/lse_tramp/fp16.S -o build/lse_tramp/fp16_check
+//   （-mcpu=apple-a8：测试框架自己的原子操作等按 ARMv8.0 生成，在 A8X 上不陷入内核模拟、不混进测量；Mac 上同样能跑）
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>

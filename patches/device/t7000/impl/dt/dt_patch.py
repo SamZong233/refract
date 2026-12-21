@@ -179,7 +179,7 @@ def patch_native(base_path=None, donor_path=None, out_json=None, out_binary=None
         # functions keep their present providers (power_ldo→pmu 0x49,
         # clock_enable→pmgr 0x13, reset/enable_cs→gpio 0x18).
         # 现已把 AppleChestnutDisplayPMU kext 从 n66 移植进 j96 内核
-        # (chestnut_port/inject_chestnut.py), 它会为 display-pmu,chestnut 提供
+        # (ios13/impl/kc/chestnut/transplant.py), 它会为 display-pmu,chestnut 提供
         # AppleDisplayPMUFunctionLDOEnable = power_ana。所以默认【保留】
         # function-power_ana, 让触摸驱动真正拿到模拟供电。
         # 仅当 DROP_POWER_ANA=1 时才删除 (旧实验: 内核未注入 chestnut 的回退)。

@@ -25,7 +25,7 @@ from patches.lib.kernel import Kernel
 
 from .transplant import align
 from .transplant.align import auto_overrides
-from .transplant.apply import transplant_kext
+from .transplant.apply import LEGACY_WEAK, transplant_kext
 from .transplant.core import KC
 
 BUNDLE = "com.apple.driver.AppleOscar"
@@ -152,7 +152,7 @@ def build(input_path, output_dir):
     auto, left = auto_overrides(KC(donor, cache), target, BUNDLE, skip=set(hid))
     if left:
         raise ValueError(f"还有没解出的外部地址: {[(hex(a), m, o) for a, m, o in left]}")
-    report = transplant_kext(input_path, donor, BUNDLE, out, overrides={**auto, **hid}, cache_dir=cache)
+    report = transplant_kext(input_path, donor, BUNDLE, out, overrides={**auto, **hid}, cache_dir=cache, verified_weak=LEGACY_WEAK)
     # 插入的槽 217 写成目标 AppleEmbeddedHIDEventService 槽 217 的值
     value = aehes["slots"][INSERT]
     data = bytearray(out.read_bytes())

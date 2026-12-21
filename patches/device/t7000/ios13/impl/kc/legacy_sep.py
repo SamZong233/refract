@@ -30,7 +30,8 @@ def build(input_path, output):
     data = bytearray(kernel.data)
     for address, before, after in patches:
         offset = kernel.offset(address, len(before))
-        assert data[offset:offset + len(before)] == before, hex(address)
+        if not (data[offset:offset + len(before)] == before):
+            raise AssertionError(hex(address))
         data[offset:offset + len(after)] = after
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(data)

@@ -6,8 +6,11 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+from core import vendor  # noqa: E402
 SRC = REPO / "tools" / "ldid"
 BIN = REPO / "tools" / "vendor" / "linux" / platform.machine() / "ldid"
 STAMP = BIN.with_name(BIN.name + ".version")
@@ -119,7 +122,8 @@ def patch_source():
 def build(force=False):
     expected = f"{COMMIT}:{PATCH_MARKER}\n"
     current = STAMP.read_text() if STAMP.is_file() else None
-    if BIN.is_file() and current == expected and not force:
+    # 仓库自带或本机构建过的：哈希也要对得上才沿用，否则从固定 commit 重建
+    if BIN.is_file() and current == expected and not force and vendor.trusted(BIN):
         print("ldid already built:", BIN)
         return BIN
 
@@ -145,6 +149,7 @@ def build(force=False):
     BIN.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(SRC / "ldid", BIN)
     BIN.chmod(0o755)
+    vendor.record_local_build(BIN)
     STAMP.write_text(expected)
     print("ldid ready:", BIN)
     return BIN

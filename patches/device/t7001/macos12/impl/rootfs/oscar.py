@@ -41,10 +41,12 @@ def build(ctx):
     binary.chmod(0o755)
     hashes = [ios_binary.sign(binary, ios_binary.entitlements(ipad / DAEMON))]
     agent = root / ROTATE
-    subprocess.run(["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2",
-                    "-framework", "CoreFoundation", "-framework", "CoreGraphics", "-framework", "IOKit",
+    subprocess.run(["clang", "-arch", "arm64", "-mcpu=apple-a8", "-mmacosx-version-min=12.0", "-O2",   # 同 ipados.CLANG_A8
+                    "-fobjc-arc", "-framework", "CoreFoundation", "-framework", "CoreGraphics", "-framework", "IOKit",
+                    "-framework", "AppKit", "-framework", "QuartzCore",   # 转屏遮罩（rotate_overlay.m）
                     "-Wl,-sectcreate,__CGPreLoginApp,__cgpreloginapp,/dev/null",
-                    str(Path(__file__).with_name("rotate.c")), "-o", str(agent)], check=True)
+                    str(Path(__file__).with_name("rotate.c")), str(Path(__file__).with_name("rotate_overlay.m")),
+                    "-o", str(agent)], check=True)
     hashes.append(ios_binary.sign(agent))
     (root / ROTATE_PLIST).parent.mkdir(parents=True, exist_ok=True)
     (root / ROTATE_PLIST).write_bytes(plistlib.dumps(ROTATE_AGENT))

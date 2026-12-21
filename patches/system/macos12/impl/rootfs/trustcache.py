@@ -48,6 +48,7 @@ def build(ctx):
     for module in ("patches.system.macos12.impl.rootfs.data_volume", "patches.system.macos12.impl.rootfs.oobe_keyboard",
                    "patches.system.macos12.impl.rootfs.touchid_enroll",
                    "patches.system.macos12.impl.rootfs.akd_identity",
+                   "patches.system.macos12.impl.rootfs.hwvol",
                    *ctx.t.get("macos_extras", ())):
         # 系统层另加的 systembag 加载器、设置助理屏幕键盘、Touch ID 录入工具；设备层另加的文件（如显卡用户态）
         rows += importlib.import_module(module).cdhashes(ctx)

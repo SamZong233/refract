@@ -80,14 +80,14 @@ def build_helper(ctx, profile="16H88"):
     if spec.get("runtime_keys"):
         defines.append("-DKEYBAG_KEYS_RUNTIME")
     if profile.startswith("macos"):
-        # 跑在 macOS 用户态上：macOS 平台、arm64（A8X 无 PAC）
+        # 跑在 macOS 用户态上：macOS 平台、arm64（A8X 无 PAC）；按 A8 生成代码（A8X 没有 LSE、fp16 运算）
         if sys.platform != "darwin":
             log.die("macOS 的 systembag 加载工具需要在 macOS 上编译")
         libs = []
         if spec.get("self_decrypt"):
             defines.append("-DSELF_DECRYPT_PAYLOAD")
             libs = ["-framework", "CoreFoundation", "-framework", "IOKit"]
-        run(["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2", *defines, str(source),
+        run(["clang", "-arch", "arm64", "-mcpu=apple-a8", "-mmacosx-version-min=12.0", "-O2", *defines, str(source),
              *libs, "-o", output])
         run(["codesign", "-s", "-", "-f", "--entitlements", str(source.with_suffix(".entitlements")), output])
         return output
@@ -124,6 +124,24 @@ def _remote(ssh, cmd, check=True):
     return result.returncode, out, err
 
 
+def _prepare_remote(ssh):
+    """在部署 helper 之前建好 REMOTE，权限要过 create_systembag 的 trusted_framework 检查。
+
+    ramdisk 的 umask 是 0（见 patches/system/macos12/rootfs/macos_data.py），直接 mkdir -p 得到 0777，
+    helper 会以“祖先目录可被组/其他用户写”为由拒绝加载 framework，全新的加密 Data 安装因此失败。
+    这里显式 umask 022、属主 0:0、权限 700；REMOTE 的父目录是 /mnt6（卷根，不由 refract 创建），
+    它若可被组/其他用户写，helper 会报出具体路径（见 create_systembag.c 的 trusted_framework）。
+    REMOTE 若是符号链接就拒绝，不跟随。"""
+    ssh.sh(f'test ! -L "{REMOTE}" && umask 022 && mkdir -p "{REMOTE}" && '
+           f'/usr/sbin/chown 0:0 "{REMOTE}" && chmod 700 "{REMOTE}"')
+
+
+def _seal_remote_files(ssh, *names):
+    """deploy_path 的 `cat >` 在 umask 0 下建出 0666 的文件：改回 root 所有、0755（helper 校验不可被组/其他写）。"""
+    paths = " ".join(f'"{REMOTE}/{name}"' for name in names)
+    ssh.sh(f'/usr/sbin/chown 0:0 {paths} && chmod 755 {paths}')
+
+
 def _run_helper(ssh, helper, cmd):
     """助手偶尔会在 main() 前被 AMFI 杀掉；重新部署后再试一次。"""
     for attempt in range(2):
@@ -133,8 +151,9 @@ def _run_helper(ssh, helper, cmd):
             print(err, end="")
         if rc == 137 and attempt == 0:
             log.log("helper 启动被杀死，重新部署后重试一次…")
+            _prepare_remote(ssh)
             ssh.deploy_path(helper, f"{REMOTE}/create_systembag")
-            ssh.sh(f'chmod 755 "{REMOTE}/create_systembag"')
+            _seal_remote_files(ssh, "create_systembag")
             continue
         if rc:
             log.die(f"远端命令失败({rc}): {cmd}\n{out}{err}")
@@ -219,10 +238,11 @@ def ensure_systembag(ctx, artifacts=None, force=False):
     else:
         framework, profile = build_framework(ctx)
         helper = build_helper(ctx, profile)
+    _prepare_remote(ssh)
     ssh.deploy_path(helper, f"{REMOTE}/create_systembag")
     ssh.deploy_path(framework, f"{REMOTE}/MobileKeyBag.preserve-BAG1")
-    ssh.sh(f'chmod 755 "{REMOTE}/create_systembag" "{REMOTE}/MobileKeyBag.preserve-BAG1"; '
-           'mkdir -p /mnt7/keybags && chmod 700 /mnt7/keybags')
+    _seal_remote_files(ssh, "create_systembag", "MobileKeyBag.preserve-BAG1")
+    ssh.sh('umask 022; mkdir -p /mnt7/keybags && /usr/sbin/chown 0:0 /mnt7/keybags && chmod 700 /mnt7/keybags')
     cmd = (f'echo SYSTEMBAG_CREATE_BEGIN; '
            f'"{REMOTE}/create_systembag" --create /mnt7 '
            f'"{REMOTE}/MobileKeyBag.preserve-BAG1"; '

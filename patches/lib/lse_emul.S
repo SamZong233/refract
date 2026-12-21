@@ -8,6 +8,29 @@
 #ifndef CMP_W
 #define CMP_W w21
 #endif
+// A8 没有 PAN：EL1 对用户给的地址做 LDAXR/STLR/LDR 时，地址若指向内核就成了任意内核读写。
+// 每次经模拟地址访存之前（含 imm 偏移、写回计算之后）都要过这个检查：忽略顶字节（TBI 标签），
+// 低 56 位必须 < 2^47 - 16。bit 55 为 0 的地址只可能走 TTBR0（用户页表），且一次最多访问
+// 16 字节（CASP X 对）也不会越过 2^47；用户 VA 上限远低于此（macOS arm64 MACH_VM_MAX_ADDRESS
+// 0x7ffffe000000，iOS 更低），超出部分 TTBR0 下本就是翻译错误，交给 copyio 恢复。
+// 不合格直接回 SIGILL 路径。用 x9/x13 作临时寄存器。
+.macro CHECK_USER reg
+    and x9, \reg, #0x00ffffffffffffff
+    movz x13, #0xfff0
+    movk x13, #0xffff, lsl #16
+    movk x13, #0x7fff, lsl #32
+    cmp x9, x13
+    b.hs .Lrecover
+.endm
+// LDAXR/STLXR/LDAR/STLR/LDAXP 在 EL1 遇到不对齐的地址是对齐异常，不一定能经 copyio 恢复；
+// 原生 LSE 不对齐本来就出错，这里直接回 SIGILL 路径。unit << size 为访问字节数。
+.macro CHECK_ALIGN reg, unit
+    mov x9, #\unit
+    lsl x9, x9, x1
+    sub x9, x9, #1
+    tst \reg, x9
+    b.ne .Lrecover
+.endm
 .text
 .p2align 2
 .globl _lse_entry
@@ -174,7 +197,7 @@ _lse_go:
 _lse_ll_start:
 #ifdef LSE_EXT
     cmp x14, #17
-    b.lo .Lll
+    b.lo .Lll_chk
     add x10, x19, #8
     cmp x14, #18
     b.eq .Lrcpc
@@ -186,6 +209,8 @@ _lse_ll_start:
     b.hs .Lfail
     cmp x4, #30
     b.hs .Lfail
+    CHECK_USER x5
+    CHECK_ALIGN x5, 8               // 一对 W 8 字节、一对 X 16 字节
     add x9, x10, x2, lsl #3
     ldp x6, x11, [x9]               // Xs, Xs+1
     add x9, x10, x4, lsl #3
@@ -216,6 +241,8 @@ _lse_ll_start:
 .Lrcpc:
     sbfx x9, x0, #12, #9            // imm9
     add x5, x5, x9
+    CHECK_USER x5                   // 加偏移之后再查
+    CHECK_ALIGN x5, 1               // 用 LDAR/STLR 代替，须自然对齐
     ubfx x9, x0, #22, #2            // opc：0 stlur，1 ldapur，2 ldapurs(64)，3 ldapurs(32)
     cmp x9, #2
     b.lo 3f
@@ -272,6 +299,7 @@ _lse_ll_start:
     orr x9, x9, x8, lsl #9
     sbfx x9, x9, #0, #10
     add x5, x5, x9, lsl #3
+    CHECK_USER x5                   // 加偏移之后再查（写回的也是这个值）
     ldr x12, [x5]
     cmp x4, #31
     b.eq 8f
@@ -287,6 +315,7 @@ _lse_ll_start:
     cmp x14, #22
     b.eq .Lpacga
     ldr x11, [x19, #0x108]          // pc
+    CHECK_USER x11                  // EL0 的 PC 本应是用户地址；AT S1E0W 也只认 EL0 可写，这里再兜一层
     mrs x9, daif                    // AT 结果在 PAR_EL1，关中断免得被别处的 AT 覆盖
     msr daifset, #3
     at s1e0w, x11                   // 用户态可写（MAP_JIT 的 JIT 区）才原地改
@@ -331,6 +360,9 @@ _lse_ll_start:
     add sp, sp, #0x20
     b _lse_done
 #endif
+.Lll_chk:
+    CHECK_USER x5                   // LSE 原子/CAS/LDAPR：进 LL/SC 循环之前查一次（x5 在循环里不变）
+    CHECK_ALIGN x5, 1
 .Lll:
     cmp x1, #0
     b.eq 10f
@@ -455,6 +487,7 @@ _lse_done:
 #endif
 .globl _lse_recover
 _lse_recover:                       // LL/SC 区间缺页恢复：直接回 SIGILL 路径
+.Lrecover:                          // 地址检查不过（CHECK_USER）也走这里，不试 FP16
 #ifndef FP16_EMU
 .Lfail:
 #endif

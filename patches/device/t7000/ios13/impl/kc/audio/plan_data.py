@@ -80,15 +80,18 @@ def bss_plan(target):
     data = next(s for s in target.segs if s['name'] == '__DATA')
     section = next(s for s in data['sections'] if s['name'] == '__bss')
     end = BSS_NEW + BSS_SIZE
-    assert BSS_NEW >= section['addr'] + section['size']
-    assert end <= data['vm'] + data['vs']
+    if not (BSS_NEW >= section['addr'] + section['size']):
+        raise AssertionError("BSS_NEW >= section['addr'] + section['size']")
+    if not (end <= data['vm'] + data['vs']):
+        raise AssertionError("end <= data['vm'] + data['vs']")
     command_offset = 32
     for _, raw in target.commands():
         if raw[:4] == struct.pack('<I', 25) and raw[8:24].rstrip(b'\0') == b'__DATA':
             index = next(i for i, s in enumerate(data['sections']) if s['name'] == '__bss')
             patch = dict(file_offset=command_offset + 72 + index * 80 + 40,
                          old=section['size'], new=end - section['addr'], width=8)
-            assert struct.unpack_from('<Q', target.data, patch['file_offset'])[0] == patch['old']
+            if not (struct.unpack_from('<Q', target.data, patch['file_offset'])[0] == patch['old']):
+                raise AssertionError("struct.unpack_from('<Q', target.data, patch['file_offset'])[0] == patch['old']")
             return dict(address=BSS_NEW, old_start=BSS_OLD, size=BSS_SIZE, section_size_patch=patch)
         command_offset += len(raw)
     raise ValueError('__DATA load command not found')
@@ -146,7 +149,8 @@ def make_data_plan(source, target, source_refs, code_start, code_end, analysis, 
         add_interval(NAMES_TABLE, NAMES_COUNT * 8, 'cstring_pointer_table')
     if any(NUMERIC_START <= address < NUMERIC_END for address in unknown):
         raw = source.read(NUMERIC_START, NUMERIC_END - NUMERIC_START)
-        assert not has_source_pointer(source, raw)
+        if not (not has_source_pointer(source, raw)):
+            raise AssertionError('not has_source_pointer(source, raw)')
         add_interval(NUMERIC_START, len(raw), 'numeric_table')
     for address in sorted(unknown):
         if address == NAMES_TABLE or NUMERIC_START <= address < NUMERIC_END:
@@ -181,7 +185,8 @@ def make_data_plan(source, target, source_refs, code_start, code_end, analysis, 
         try:
             address = allocator.allocate(len(data), strings='cstring' in kinds)
             if 'cstring_pointer_table' in kinds:
-                assert old == NAMES_TABLE and len(data) == NAMES_COUNT * 8
+                if not (old == NAMES_TABLE and len(data) == NAMES_COUNT * 8):
+                    raise AssertionError('old == NAMES_TABLE and len(data) == NAMES_COUNT * 8')
                 for index, pointee in enumerate(names):
                     mapped = addresses[pointee]
                     struct.pack_into('<Q', data, index * 8, mapped)

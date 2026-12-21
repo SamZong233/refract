@@ -42,6 +42,8 @@ extern void vfs_setmntswap(struct mount *mp);         // MNTK_SYSTEM | MNTK_SWAP
 // struct vfsstatfs
 #define ST_FSTYPENAME   0x50
 #define ST_MNTONNAME    0x60
+#define ST_MNTFROMNAME  0x460    // f_mntfromname，紧跟 f_mntonname[MAXPATHLEN]
+#define MAXPATHLEN      1024
 
 #define ROLE_SYSTEM 0x1
 #define ROLE_VM     0x8
@@ -52,6 +54,53 @@ extern void vfs_setmntswap(struct mount *mp);         // MNTK_SYSTEM | MNTK_SWAP
 #define MNT_ROOTFS      0x4000
 #define MNT_DONTBROWSE  0x100000
 #define MNT_NOATIME     0x10000000
+
+// 挂载来源去掉快照前缀（"快照名@/dev/disk0s1s1" 取 @ 之后），再去掉 "/dev/" 前缀，
+// 这样 "disk1s2" 与 "/dev/disk1s1" 两种写法能直接比较
+static const char *mnt_dev(const char *from)
+{
+    const char *dev = from;
+    for (int i = 0; i < MAXPATHLEN && from[i]; i++)
+        if (from[i] == '@')
+            dev = from + i + 1;
+    if (dev[0] == '/' && dev[1] == 'd' && dev[2] == 'e' && dev[3] == 'v' && dev[4] == '/')
+        dev += 5;
+    return dev;
+}
+
+// APFS 卷设备 "diskNs…sK" 去掉最后一段 "sK" 就是容器设备；返回容器设备名长度，不是这种形式返回 0
+static int container_len(const char *dev)
+{
+    int n = 0, k;
+    while (n < MAXPATHLEN && dev[n])
+        n++;
+    if (n >= MAXPATHLEN)
+        return 0;
+    k = n;
+    while (k > 0 && dev[k - 1] >= '0' && dev[k - 1] <= '9')
+        k--;
+    if (k == n || k < 2 || dev[k - 1] != 's' || dev[k - 2] < '0' || dev[k - 2] > '9')
+        return 0;
+    return k - 1;
+}
+
+// 卷组 UUID 写在卷超级块里，外接镜像可以照抄；再要求 Data 与根卷在同一个 APFS 容器（设备名同前缀）。
+// 故意"认不出就放行"（fail-open）：两边任何一个来源认不出（不是 [/dev/]disk…s…）都没法判断，
+// 保持移植前的行为照常关联。这里拒绝的代价是 Data 不关联 → firmlink 全部失效 → 无法登录，
+// 比放过一个照抄卷组 UUID 的外接镜像严重得多；只有两边都认得出且容器不同时才拒绝。
+static int same_container(const char *st, const char *rst)
+{
+    const char *a = mnt_dev(st + ST_MNTFROMNAME), *b = mnt_dev(rst + ST_MNTFROMNAME);
+    int la = container_len(a), lb = container_len(b);
+    if (!la || !lb)
+        return 1;
+    if (la != lb)
+        return 0;
+    for (int i = 0; i < la; i++)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
+}
 
 static void link_fs(char *fs)
 {
@@ -82,7 +131,7 @@ void refract_vg_data(char *fs)
                 char *rfs = vfs_fsprivate(rmp);
                 char *rsb = AT(rfs, FS_SB, char *);
                 if (AT(rsb, SB_ROLE, uint16_t) == ROLE_SYSTEM && !uuid_is_null(rsb + SB_VGID) &&
-                    uuid_compare(sb + SB_VGID, rsb + SB_VGID) == 0 &&
+                    uuid_compare(sb + SB_VGID, rsb + SB_VGID) == 0 && same_container(st, rst) &&
                     (AT(rsb, SB_FEATURES, uint8_t) & FEAT_VOLGRP_SYSTEM_INO_SPACE)) {
                     link_fs(fs);
                     link_fs(rfs);

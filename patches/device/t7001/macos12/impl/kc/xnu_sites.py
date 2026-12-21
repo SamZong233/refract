@@ -31,6 +31,10 @@ SITES = {
     "iogpu_dev": dict(site=0xfffffff00668259c, words=(0xa9bd57f6,), replay=True),     # AGXDevice::getTargetAndMethodForIndex：stp x22, x21, [sp, #-0x30]!
     "iogpu_shared": dict(site=0xfffffff0066a5e60, words=(0x7100403f,), replay=True),  # AGXSharedUserClient::externalMethod：cmp w1, #0x10
     "iogpu_queue": dict(site=0xfffffff00667d0dc, words=(0x7104003f,), replay=True),   # AGXCommandQueue::externalMethod：cmp w1, #0x100
+    # IOAccelSharedUserClient2::free 入口（IOAcceleratorFamily2；AGXSharedUserClient vtable 的 free 槽直接指向它）：
+    # stp x20, x19, [sp, #-0x20]!（重放这一条）；后几条 stp x29, x30 / add x29 / mov x19, x0 / ldr x0, [x0, #0xe0] 只核对
+    "iogpu_close": dict(site=0xfffffff006654520, words=(0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xaa0003f3, 0xf9407000),
+                        replay=True),
     # IOMFB swap 提交（CLCDTransaction 大小检查函数入口：sub sp, sp, #0x40）：macOS 0x320 记录转 iOS 0x318
     "clcd_swap": dict(site=0xfffffff0067efa80, words=(0xd10103ff,), replay=True),
     # AppleMobileADBE0::getBlock 入口（mov x8, x0）：块 0x3f 当前数字输出模式（kc/adbe_digital_modes.py 配套）
@@ -54,6 +58,18 @@ WORDS = {
     "mount_nosuid": (0xfffffff00730f60c, 0x321d0109, 0x2a0803e9),
     # 同处 MNT_MULTILABEL 分支合并进来的 NOSUID（mov w9, #0x8 -> #0，后接 movk #0x400 lsl 16）
     "mount_nosuid_ml": (0xfffffff00730f620, 0x52800109, 0x52800009),
+}
+
+# AGXSharedUserClient 的 vtable（对象 +0 存的值，即 ZTV+0x10；构造函数 0xfffffff006672164、0xfffffff0066a6c60 处
+# adrp/add x8 取它写进对象，元类 0xfffffff007a4d5f0 以 "AGXSharedUserClient" 注册）。
+# 槽位序号取自 __ZTV12IOUserClient：free 14、externalMethod 168。free 槽不是 AGX 的覆盖，而是基类
+# IOAccelSharedUserClient2 的 free（它自己的 vtable 0xfffffff006f251a8 也指向同一函数），所以 C 里要按 vtable 过滤。
+AGX_SHARED_VTABLE = 0xfffffff006f31d28
+
+# 按 8 字节核对（不改）：(地址, 原值)。构建时对不上就拒绝
+QWORDS = {
+    "agx_shared_free": (AGX_SHARED_VTABLE + 8 * 14, 0xfffffff006654520),             # -> iogpu_close 挂钩点
+    "agx_shared_external_method": (AGX_SHARED_VTABLE + 8 * 168, 0xfffffff0066a5e60),  # -> iogpu_shared 挂钩点
 }
 
 # posix_spawn 端口动作循环（PSPA_AU_SESSION 分支用）：继续下一项 / 出错收尾 / 出错前恢复 x24
@@ -107,6 +123,7 @@ DEFINES = {
 SYMBOLS = {
     "nvram_perm_default": 0xfffffff007104b80,       # IONVRAM 权限表末尾的默认项（FullAccess）
     "nvram_perm_kernel_only": 0xfffffff007104b50,   # 权限表 com.apple.System.sep.art 项（KernelOnly）
+    "agx_shared_user_client_vtable": AGX_SHARED_VTABLE,  # iogpu_compat.c refract_iogpu_client_gone 比对用
     "audit_default_se": 0xfffffff0077d48a0,
     "kauth_cred_update": 0xfffffff00755490c,
     "kauth_cred_proc_update": 0xfffffff007584c10,

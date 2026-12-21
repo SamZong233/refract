@@ -6,6 +6,9 @@
 2. getScanResult 结果取完时返回 0xe0820446（Family Last Scan Result）。iOS 的 Apple80211Scan 认它和 EIO，
    macOS airportd 内置的 Apple80211Scan 只认 EIO(5)，其它值当失败并丢掉已取到的结果。改成返回 5
    （错误表里这个码对应的 errno 本来就是 5）。
+   改的这条 orr 前面紧挨着 mov w8, #0x444; movk w8, #0xe082, lsl #16，三条连着只产出 0xe0820446 这一个值，
+   而且是 w19（返回值）在这条路径上唯一的赋值：只有"取完"这条出口受影响，其它返回值原样。三条一起核对，
+   前两条原样写回，常量的来源变了就拒绝打补丁。
 """
 import struct
 
@@ -14,7 +17,8 @@ from patches.lib.kernel import Kernel
 
 SITES = (
     (0xfffffff0062649e8, (0xD10343FF, 0xA9076FFC), (0x52800000, 0xD65F03C0)),   # isScanDisallowedByAwdl → mov w0,#0; ret
-    (0xfffffff006266950, (0x321F0113,), (0x528000B3,)),                        # orr w19,w8,#2 → mov w19,#5
+    (0xfffffff006266948, (0x52808888, 0x72BC1048, 0x321F0113),                 # mov w8,#0x444; movk w8,#0xe082,lsl#16;
+     (0x52808888, 0x72BC1048, 0x528000B3)),                                    # orr w19,w8,#2 → mov w19,#5
 )
 
 

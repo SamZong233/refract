@@ -400,12 +400,89 @@ static int readback(const char *path) {
     return 0;
 }
 
+/* Declared here because the Linux cross-build's minimal unistd.h omits them;
+ * identical to the Apple SDK prototypes. */
+extern uid_t getuid(void);
+extern uid_t geteuid(void);
+
+/* This helper is signed with keystore.device / EffaceableStorage / disk-device-access
+ * entitlements and sits in the trust cache, so it must never become a loader for a
+ * caller-chosen image (D3). Rules:
+ *   - only root may run it (real and effective uid);
+ *   - the default MobileKeyBag path is always allowed (on macOS it lives only in the
+ *     dyld shared cache, so there is no file to inspect);
+ *   - any other path (the ramdisk's patched copy under /mnt6/.refract-bootstrap) must
+ *     be absolute, free of ".." components, a root-owned regular file that is not
+ *     group/other-writable, and every ancestor directory must be a real directory
+ *     (not a symlink) owned by root and not group/other-writable.
+ * No libc string helpers beyond strcmp: the minimal iOS SDK does not declare them. */
+static int trusted_framework(const char *path) {
+    struct stat st;
+    char buf[1024];
+    unsigned long n = 0;
+    if (strcmp(path, DEFAULT_FRAMEWORK) == 0)
+        return 1;
+    if (path[0] != '/')
+        return 0;
+    while (path[n]) {
+        if (n + 1 >= sizeof(buf))
+            return 0;
+        buf[n] = path[n];
+        n++;
+    }
+    buf[n] = 0;
+    for (unsigned long i = 0; i < n; i++) {
+        if (buf[i] == '/' && buf[i + 1] == '.' && buf[i + 2] == '.' &&
+            (buf[i + 3] == '/' || buf[i + 3] == 0))
+            return 0;
+    }
+    if (lstat(buf, &st) != 0) {
+        ERR("framework lstat failed: %s\n", buf);
+        return 0;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 022)) {
+        /* 指出具体是哪一项不合格：ramdisk 的 umask 是 0，部署方漏设权限时一眼能看出来。 */
+        ERR("untrusted framework file: %s (uid=%u mode=%o)\n", buf,
+            (unsigned)st.st_uid, (unsigned)(st.st_mode & 07777));
+        return 0;
+    }
+    for (unsigned long i = n; i-- > 0;) {
+        if (buf[i] != '/')
+            continue;
+        if (i == 0) {
+            buf[0] = '/';
+            buf[1] = 0;
+        } else {
+            buf[i] = 0;
+        }
+        if (lstat(buf, &st) != 0) {
+            ERR("framework ancestor lstat failed: %s\n", buf);
+            return 0;
+        }
+        if (!S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 022)) {
+            ERR("untrusted framework ancestor: %s (uid=%u mode=%o)\n", buf,
+                (unsigned)st.st_uid, (unsigned)(st.st_mode & 07777));
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     const char *framework = DEFAULT_FRAMEWORK;
+
+    if (getuid() != 0 || geteuid() != 0) {
+        ERR("%s: must be run as root\n", argv[0]);
+        return 2;
+    }
 
     if (argc >= 2 && strcmp(argv[1], "--load") == 0) {
         const char *mountpoint = argc > 2 ? argv[2] : "/mnt7";
         framework = argc > 3 ? argv[3] : DEFAULT_FRAMEWORK;
+        if (!trusted_framework(framework)) {
+            ERR("refusing untrusted MobileKeyBag path: %s\n", framework);
+            return 2;
+        }
         return load_mode(mountpoint, framework);
     }
 
@@ -420,6 +497,10 @@ int main(int argc, char **argv) {
     const char *mountpoint = argv[2];
     if (argc == 4)
         framework = argv[3];
+    if (!trusted_framework(framework)) {
+        ERR("refusing untrusted MobileKeyBag path: %s\n", framework);
+        return 2;
+    }
     char path[1024], recovery[1040];
     if ((unsigned)snprintf(path, sizeof(path), "%s/keybags/systembag.kb", mountpoint) >= sizeof(path))
         return 2;

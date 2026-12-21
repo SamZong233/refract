@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -114,6 +115,53 @@ def snapshot_tree(source, dest, device_id, build, entries=None):
     return finalize(partial, dest, device_id, build, entries)
 
 
+SEP_FIRMWARE = "usr/standalone/firmware/sep-firmware.img4"
+
+
+def _preboot_slice():
+    """原机 Preboot 卷的分区号（devices/<设备>.py 的 slices.preboot）；原机没有 Preboot（iOS 12 机型）时为 None。"""
+    return target.device(target.current()).get("slices", {}).get("preboot")
+
+
+def _preboot_dir(session, rel):
+    """在已挂到 /mnt8 的原机 Preboot 里选原机系统那份 <boot-manifest-hash> 目录；没有含 rel 的目录时返回 None。
+
+    以 Preboot 根上的 active 为准（系统记录的当前启动 manifest 哈希）。没有 active 时只有一个目录含 rel
+    才用它；多个目录（以前刷机留下的旧目录）又说不清哪个是当前的，就报错，不猜。"""
+    listing = session.sh(f'for d in /mnt8/[0-9A-F]*; do [ -e "$d"/{shlex.quote(rel)} ] && echo "${{d#/mnt8/}}"; done; true',
+                         check=False, timeout=120)
+    candidates = [n for n in listing.decode(errors="replace").split() if re.fullmatch(r"[0-9A-F]+", n)]
+    active = session.sh("cat /mnt8/active 2>/dev/null", check=False).decode(errors="replace").strip()
+    if re.fullmatch(r"[0-9A-Fa-f]+", active or ""):
+        active = active.upper()
+        if active in candidates:
+            return active
+        if candidates:
+            raise DonorError(f"Preboot 的 active 指向 {active}，但只有 {', '.join(candidates)} 下有 {rel}，"
+                             "不确定哪个是原机系统的，不读取")
+        return None
+    if len(candidates) > 1:
+        raise DonorError(f"Preboot 有多个 manifest 目录含 {rel}（{', '.join(candidates)}）且没有 active，"
+                         "无法确定原机系统用的是哪个")
+    return candidates[0] if candidates else None
+
+
+def _read_preboot(session, preboot, rel):
+    """只读挂原机 Preboot 到 /mnt8，读原机系统那份 <boot-manifest-hash>/rel；没有时返回 b""。
+    目录按 _preboot_dir 选（snapshot_device 与 refresh_if_stale 都走这里，比对时两边取的是同一份）；
+    说不清是哪个目录时抛 DonorError。"""
+    # 之前的运行被强杀时 /mnt8 可能还挂着：先卸掉，否则这次挂载失败，之后每次都失败直到 ramdisk 重启（R-14）
+    session.sh("/sbin/umount /mnt8 2>/dev/null", check=False)
+    try:
+        session.sh(f"mkdir -p /mnt8 && /sbin/mount_apfs -o ro /dev/disk0s1s{preboot} /mnt8")
+        name = _preboot_dir(session, rel)
+        if not name:
+            return b""
+        return session.sh(f"cat /mnt8/{name}/{shlex.quote(rel)}", check=False, timeout=120)
+    finally:
+        session.sh("/sbin/umount /mnt8", check=False)
+
+
 def snapshot_device(session, system_slice, dest, device_id, expected_build, entries=None):
     """从设备 SystemA（s1，只读挂载在 /mnt1）通过 ssh 流式拷出白名单，生成快照。
 
@@ -126,15 +174,11 @@ def snapshot_device(session, system_slice, dest, device_id, expected_build, entr
     staging = tempfile.mkdtemp(prefix="refract-donor-", dir=parent)
     try:
         # iOS 15 起 SEP 固件不在 System 卷，在 Preboot 的 <boot-manifest-hash>/ 下：s1 没有就从那里取
-        sep = "usr/standalone/firmware/sep-firmware.img4"
-        preboot = target.device(target.current()).get("slices", {}).get("preboot")
+        sep = SEP_FIRMWARE
+        preboot = _preboot_slice()
         if sep in entries and preboot and session.sh(
                 f'test -e /mnt1/{sep} || echo missing', check=False).strip() == b"missing":
-            session.sh(f"mkdir -p /mnt8 && /sbin/mount_apfs -o ro /dev/disk0s1s{preboot} /mnt8")
-            try:
-                data = session.sh(f'h=$(ls -d /mnt8/[0-9A-F]*/{sep} | head -1) && cat "$h"', timeout=120)
-            finally:
-                session.sh("/sbin/umount /mnt8", check=False)
+            data = _read_preboot(session, preboot, sep)
             if not data:
                 raise DonorError(f"s1 和 Preboot（s{preboot}）都没有 {sep}")
             os.makedirs(os.path.join(staging, os.path.dirname(sep)), exist_ok=True)
@@ -223,22 +267,39 @@ __all__ = [
 # 每次刷机都会按设备重新个性化签名的文件。快照若来自上一次刷机，这些文件就是旧的：
 # 旧的 SEP 固件让 seputil --load 直接内核崩溃（实机），旧的基带票据让基带起不来。
 PERSONALIZED = (
-    "usr/standalone/firmware/sep-firmware.img4",
+    SEP_FIRMWARE,
     "usr/local/standalone/firmware/Baseband/Mav10/bbticket.der",
     "usr/local/standalone/firmware/Baseband/Mav10/sbl1.mbn",
 )
 
 
+def _native_build(session):
+    """/mnt1 上 SystemVersion.plist 的 build；读不到返回 None。"""
+    raw = session.sh('cat "/mnt1/System/Library/CoreServices/SystemVersion.plist" 2>/dev/null', check=False)
+    try:
+        return plistlib.loads(raw).get("ProductBuildVersion") if raw else None
+    except Exception:
+        return None
+
+
 def refresh_if_stale(session, system_slice, dest, device_id, expected_build):
-    """设备上的 iOS 12 还在时，比对个性化文件；与快照不一致说明快照来自上一次刷机，重新生成。
-    iOS 12 已删（s1 读不到这些文件）时沿用现有快照。返回 True 表示快照已更新。"""
+    """设备上的原机系统还在时，比对个性化文件；与快照不一致说明快照来自上一次刷机，重新生成。
+    原机系统已被覆盖（读不到 SEP 固件）时沿用现有快照。返回 True 表示快照已更新。
+
+    SEP 固件和 snapshot_device 取法一致：iOS 12 机型在 s1 的 System 卷上；原机是 iOS 15 的机型（j81）
+    不在 System 卷，在 Preboot 的 <boot-manifest-hash>/ 下，s1 上是原机系统（SystemVersion 的 build
+    等于 expected_build）时从 Preboot 读。调用方（Flow._refresh_donor）只在记录说 s1 仍是原机系统时才调用。"""
     session.mount(system_slice, "/mnt1", ro=True)
     try:
         stale = []
         for rel in PERSONALIZED:
             data = session.sh(f'cat "/mnt1/{rel}" 2>/dev/null', check=False)
+            if not data and rel == SEP_FIRMWARE and _preboot_slice() and _native_build(session) == expected_build:
+                data = _read_preboot(session, _preboot_slice(), rel)
             if not data:
-                return False
+                if rel == SEP_FIRMWARE:
+                    return False        # 没有 SEP 固件：s1 上已不是原机系统
+                continue                # 没有基带的机型（如 j81 WiFi 版）没有基带票据，只比 SEP
             local = os.path.join(dest, rel)
             if not os.path.isfile(local):
                 stale.append(rel)

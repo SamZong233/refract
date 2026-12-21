@@ -30,7 +30,7 @@ from pathlib import Path
 
 from patches.lib.kernel import Kernel
 
-from .transplant.apply import _alloc, _claims, transplant_kext
+from .transplant.apply import LEGACY_WEAK, _alloc, _claims, transplant_kext
 from .transplant.core import KC
 
 REPO = next(p for p in Path(__file__).resolve().parents if (p / "core" / "target.py").is_file())
@@ -145,7 +145,7 @@ def build(input_path, output_dir):
     current, reports = Path(input_path), {}
     for bundle, overrides in OVERRIDES.items():
         out = output_dir / f"kernel.{bundle.rsplit('.', 1)[1]}.raw"
-        reports[bundle] = transplant_kext(current, DONOR, bundle, out, overrides=overrides, cache_dir=cache)
+        reports[bundle] = transplant_kext(current, DONOR, bundle, out, overrides=overrides, cache_dir=cache, verified_weak=LEGACY_WEAK)
         current = out
     out = output_dir / "kernel.port_baseband.raw"
     out.write_bytes(current.read_bytes())

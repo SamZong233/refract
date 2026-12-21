@@ -13,6 +13,9 @@
 #include <mach/mach_time.h>
 #include <dlfcn.h>
 #include <Accelerate/Accelerate.h>
+#include <Security/Security.h>
+#include <bsm/libbsm.h>
+#include <sys/stat.h>
 
 #define SERVICE "com.apple.appleh13camerad"
 
@@ -62,6 +65,86 @@ static Dev devs[] = {
     {.name = "iSight Camera", .ispStream = 0, .flip = 1, .active = -1},
 };
 #define NDEV 2
+
+// 来访者校验。DAL 插件跑在 App 自己的进程里，所以不能按可执行文件路径白名单（会挡掉所有 App），
+// 改为按 OS 对摄像头本来的规则逐条核对（连接建立时一次，不通过就取消连接）：
+//   1. euid 必须是 root 或当前控制台用户（/dev/console 属主）：别的登录用户、后台服务账号拿不到画面；
+//   2. 在沙盒里的进程必须被允许 device-camera 操作（App 沙盒只有带 com.apple.security.device.camera 才放行）。
+//      服务名借的是 appleh13camerad，App 沙盒能 look up 它，所以这一条在这里补上；
+//   3. 开了 hardened runtime 的非平台二进制必须带 com.apple.security.device.camera 授权（与系统对
+//      hardened runtime 的要求一致）；平台二进制（FaceTime、Photo Booth、WebKit 的 GPU 进程等）放行。
+// 沙盒检查按审计令牌（sandbox_check_by_audit_token，运行时 dlsym 取，SDK 没有公开声明），不受 pid 复用影响；
+// 取不到时才退回按 pid 的 sandbox_check（连接建立时立即检查，复用窗口很小）。
+// 先用 SANDBOX_FILTER_NONE + 空操作名问"在不在沙盒里"：不在沙盒里的进程（终端里跑的程序、平台守护进程）
+// 不再查 device-camera，照常放行；在沙盒里、或连这一问都出错的进程，device-camera 检查出错（-1）按拒绝处理（C-05）。
+// TCC 的"允许访问摄像头"用户授权仍由 App 侧 CoreMediaIO/AVFoundation 走 tccd，这里不重复查
+// （要以审计令牌替别的进程查 TCC 需要守护进程带 tcc 私有授权，未验证，故不做；列入下一轮 P4）。
+extern void xpc_connection_get_audit_token(xpc_connection_t, audit_token_t *);
+extern int sandbox_check(pid_t, const char *, int, ...);
+typedef int (*SandboxCheckByToken)(audit_token_t, const char *, int, ...);
+#define SB_FILTER_NONE 0            // enum sandbox_filter_type 的 SANDBOX_FILTER_NONE（私有头文件）
+
+// 返回值同 sandbox_check：0 = 允许（问"在不在沙盒"时 = 不在），1 = 拒绝（= 在沙盒里），-1 = 出错
+static int sandboxCheck(audit_token_t tok, pid_t pid, const char *op)
+{
+    static SandboxCheckByToken byToken;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ byToken = (SandboxCheckByToken)dlsym(RTLD_DEFAULT, "sandbox_check_by_audit_token"); });
+    if (byToken) return byToken(tok, op, SB_FILTER_NONE);
+    return sandbox_check(pid, op, SB_FILTER_NONE);
+}
+// SDK 把 SecTaskGetCodeSignStatus 标成 macOS 不可用；改用 libsystem 的 csops_audittoken（CS_OPS_STATUS = 0），按审计令牌查，不受 pid 复用影响。
+extern int csops_audittoken(pid_t, unsigned int, void *, size_t, audit_token_t *);
+#define CS_RUNTIME_FLAG         0x00010000
+#define CS_PLATFORM_BINARY_FLAG 0x04000000
+
+static BOOL peerAllowed(xpc_connection_t c)
+{
+    audit_token_t tok;
+    xpc_connection_get_audit_token(c, &tok);
+    uid_t euid = audit_token_to_euid(tok);
+    pid_t pid = audit_token_to_pid(tok);
+    struct stat st;
+    if (stat("/dev/console", &st) == 0) {
+        if (euid != 0 && euid != st.st_uid) {
+            NSLog(@"拒绝 pid %d：euid %u 不是 root 也不是控制台用户 %u", pid, euid, st.st_uid);
+            return NO;
+        }
+    } else if (euid != 0 && euid < 501) {    // 读不到控制台属主（如守护进程沙盒不放行）：至少挡掉系统服务账号
+        NSLog(@"拒绝 pid %d：euid %u 是系统账号（/dev/console 不可读）", pid, euid);
+        return NO;
+    }
+    // 不在沙盒里（0）就不查 device-camera；在沙盒里（1）或查不清（-1）时，device-camera 必须明确允许（0）
+    int sandboxed = sandboxCheck(tok, pid, NULL);
+    if (sandboxed != 0) {
+        int sb = sandboxCheck(tok, pid, "device-camera");
+        if (sb != 0) {
+            NSLog(@"拒绝 pid %d：%@", pid, sb == 1 ? @"沙盒不允许 device-camera"
+                                                 : @"沙盒检查出错（在沙盒里或无法确认，按拒绝处理）");
+            return NO;
+        }
+    }
+    SecTaskRef task = SecTaskCreateWithAuditToken(kCFAllocatorDefault, tok);
+    if (!task) {
+        NSLog(@"拒绝 pid %d：取不到代码签名信息", pid);
+        return NO;
+    }
+    BOOL ok = YES;
+    uint32_t cs = 0;
+    if (csops_audittoken(pid, 0 /* CS_OPS_STATUS */, &cs, sizeof cs, &tok) != 0) {
+        NSLog(@"拒绝 pid %d：读不到代码签名状态", pid);
+        CFRelease(task);
+        return NO;
+    }
+    if ((cs & CS_RUNTIME_FLAG) && !(cs & CS_PLATFORM_BINARY_FLAG)) {
+        CFTypeRef v = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.security.device.camera"), NULL);
+        ok = v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
+        if (v) CFRelease(v);
+        if (!ok) NSLog(@"拒绝 pid %d：hardened runtime 但没有 com.apple.security.device.camera", pid);
+    }
+    CFRelease(task);
+    return ok;
+}
 
 static dispatch_queue_t q;
 static NSMutableArray *clients;             // 每项 @[conn, NSMutableIndexSet(已开流设备)]
@@ -278,6 +361,12 @@ int main(int argc, char **argv)
         xpc_connection_t l = xpc_connection_create_mach_service(SERVICE, q, XPC_CONNECTION_MACH_SERVICE_LISTENER);
         xpc_connection_set_event_handler(l, ^(xpc_object_t c) {
             if (xpc_get_type(c) != XPC_TYPE_CONNECTION) return;
+            if (!peerAllowed(c)) {          // 收到的连接处于挂起状态：先给空处理器并恢复，再取消
+                xpc_connection_set_event_handler(c, ^(xpc_object_t m) {});
+                xpc_connection_resume(c);
+                xpc_connection_cancel(c);
+                return;
+            }
             [clients addObject:@[c, [NSMutableIndexSet indexSet]]];
             xpc_connection_set_target_queue(c, q);
             xpc_connection_set_event_handler(c, ^(xpc_object_t m) { handle(c, m); });

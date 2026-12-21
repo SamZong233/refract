@@ -141,7 +141,13 @@ def parse_args(argv):
     return opt
 
 
+_LDID = None
+
+
 def ldid_path():
+    global _LDID
+    if _LDID:
+        return _LDID
     env = os.environ.get("N56_LDID")
     candidates = []
     if env:
@@ -150,10 +156,19 @@ def ldid_path():
     found = shutil.which("ldid")
     if found:
         candidates.append(found)
+    # 本脚本可能被单独调用（不经 core.codesign.ensure_path），这里自己核对 tools/vendor 里的 ldid：
+    # 与 core/vendor.py 的清单（或本机构建记录）不符就拒绝执行，不回落到别的候选。
+    sys.path.insert(0, str(REPO))
+    from core import vendor
     for candidate in candidates:
         path = Path(candidate)
         if path.is_file() and (path.stat().st_mode & 0o111):
-            return str(path)
+            try:
+                vendor.verify(path)
+            except vendor.VendorError as exc:
+                die(str(exc))
+            _LDID = str(path)
+            return _LDID
     die("Linux ad-hoc signing needs ldid: run python3 tools/build_ldid.py "
         "(or tools/setup.py), or set N56_LDID")
 

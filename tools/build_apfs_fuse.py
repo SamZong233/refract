@@ -5,8 +5,11 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+from core import vendor  # noqa: E402
 SRC = REPO / "tools" / "apfs-fuse"
 BUILD = SRC / "build"
 BIN = REPO / "tools" / "vendor" / "linux" / platform.machine() / "apfs-fuse"
@@ -35,8 +38,11 @@ def patch_header():
 
 def build():
     if BIN.is_file():
-        print("apfs-fuse already built:", BIN)
-        return BIN
+        # 仓库自带或本机构建过的：哈希对得上才沿用，否则从固定 commit 重建
+        if vendor.trusted(BIN):
+            print("apfs-fuse already built:", BIN)
+            return BIN
+        print("apfs-fuse SHA-256 不在清单里，从源码重建:", BIN)
 
     for tool in ("git", "cmake"):
         if not shutil.which(tool):
@@ -58,6 +64,7 @@ def build():
     BIN.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(BUILD / "apfs-fuse", BIN)
     BIN.chmod(0o755)
+    vendor.record_local_build(BIN)
     print("apfs-fuse ready:", BIN)
     return BIN
 

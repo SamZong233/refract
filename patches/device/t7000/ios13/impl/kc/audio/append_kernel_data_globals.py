@@ -26,8 +26,10 @@ def data_globals(paths, symbols, references):
             for address in (*META_SLOTS, LOG_DEFAULT, STACK_GUARD)}
     log_target = int(symbols['__os_log_default'], 16)
     create_target = int(symbols['_os_log_create'], 16)
-    assert address_registers(source, disassemble(source, 0xfffffff007cecc30, 12))['x0'] == LOG_DEFAULT
-    assert address_registers(target, disassemble(target, create_target, 12))['x0'] == log_target
+    if not (address_registers(source, disassemble(source, 0xfffffff007cecc30, 12))['x0'] == LOG_DEFAULT):
+        raise AssertionError("address_registers(source, disassemble(source, 0xfffffff007cecc30, 12))['x0'] == LOG_DEFAULT")
+    if not (address_registers(target, disassemble(target, create_target, 12))['x0'] == log_target):
+        raise AssertionError("address_registers(target, disassemble(target, create_target, 12))['x0'] == log_target")
     globals_map = {
         hex(LOG_DEFAULT): dict(id='_os_log_default', kind='address', to=hex(log_target),
                                target_symbol='__os_log_default', reference_pcs=uses[LOG_DEFAULT],
@@ -45,7 +47,8 @@ def data_globals(paths, symbols, references):
         pointer_symbol = f'__ZN{len(name)}{name}9metaClassE'
         target_meta = int(symbols[meta_symbol], 16)
         target_pointer_slot = int(symbols[pointer_symbol], 16)
-        assert real(struct.unpack('<Q', target.read(target_pointer_slot, 8))[0]) == target_meta
+        if not (real(struct.unpack('<Q', target.read(target_pointer_slot, 8))[0]) == target_meta):
+            raise AssertionError("real(struct.unpack('<Q', target.read(target_pointer_slot, 8))[0]) == target_meta")
         globals_map[hex(slot)] = dict(id=f'{name}::metaClass pointer', kind='metaclass_pointer_slot',
                                       source_pointee=hex(source_meta), target_pointee=hex(target_meta),
                                       target_gmeta_symbol=meta_symbol,

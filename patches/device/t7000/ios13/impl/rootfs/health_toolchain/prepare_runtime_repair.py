@@ -38,21 +38,27 @@ def check_layout(path):
     data = path.read_bytes()
     layout = segments(data)
     linkedit = next(s for s in layout if s['name'] == '__LINKEDIT')
-    assert linkedit['file'] == max(s['file'] for s in layout)
+    if not (linkedit['file'] == max(s['file'] for s in layout)):
+        raise AssertionError("linkedit['file'] == max(s['file'] for s in layout)")
     for segment in layout:
         protection = struct.unpack_from('<I', data, segment['command'] + 60)[0]
-        assert segment['filesize'] <= segment['size']
+        if not (segment['filesize'] <= segment['size']):
+            raise AssertionError("segment['filesize'] <= segment['size']")
         if protection & 4:
-            assert segment['filesize'] == segment['size']
-        assert segment['file'] + segment['filesize'] <= len(data)
+            if not (segment['filesize'] == segment['size']):
+                raise AssertionError("segment['filesize'] == segment['size']")
+        if not (segment['file'] + segment['filesize'] <= len(data)):
+            raise AssertionError("segment['file'] + segment['filesize'] <= len(data)")
     dyld = next(pos for kind, pos, _ in commands(data) if kind == 0x80000022)
     end = linkedit['file']
     for field in range(8, 48, 8):
         start, size = struct.unpack_from('<II', data, dyld + field)
         if size:
-            assert start >= end
+            if not (start >= end):
+                raise AssertionError('start >= end')
             end = start + size
-    assert end <= linkedit['file'] + linkedit['filesize']
+    if not (end <= linkedit['file'] + linkedit['filesize']):
+        raise AssertionError("end <= linkedit['file'] + linkedit['filesize']")
 
 
 from parallel import map_libraries

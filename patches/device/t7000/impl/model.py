@@ -10,7 +10,12 @@ from pathlib import Path
 
 
 def device_model(ctx):
-    model = (ctx.t.get("device", {}).get("model") or "n56ap").upper()
+    # 不再缺省回落到 n56ap：N61 的清单若丢了 model，静默套 N56 的机型值会打出错的补丁。
+    # target.load()/native() 总会把 devices/<名>.py 的 model 带进 ctx.t["device"]。
+    model = (ctx.t.get("device") or {}).get("model")
+    if not model:
+        raise ValueError(f"目标清单 {ctx.t.get('name', '?')} 没有 device.model，无法确定机型（不再默认 N56）")
+    model = model.upper()
     return model[:-2] if model.endswith("AP") else model
 
 

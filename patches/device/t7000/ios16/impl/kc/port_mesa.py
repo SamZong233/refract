@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 
 from .transplant.align import auto_overrides
-from .transplant.apply import donor_8plus, transplant_kext
+from .transplant.apply import LEGACY_WEAK, donor_8plus, transplant_kext
 from .transplant.core import KC, imports
 
 ORDER = ("com.apple.iokit.AppleSEPGenericTransfer", "com.apple.iokit.IOBiometricFamily",
@@ -34,7 +34,7 @@ def build(input_path, output_dir):
         if left:
             raise ValueError(f"{bundle}: 还有没解出的外部地址: {[(hex(a), m, o) for a, m, o in left]}")
         reports[bundle] = transplant_kext(current, donor, bundle, out, overrides=auto, cache_dir=cache,
-                                          moved=list(moved))
+                                          moved=list(moved), verified_weak=LEGACY_WEAK)
         moved += reports[bundle]["layout"]
         current = out
     (output_dir / "port_mesa.json").write_text(json.dumps(reports, indent=1, default=hex))

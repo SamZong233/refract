@@ -39,7 +39,9 @@ RAMDISK_SEND = ["iBSS", "iBEC", "ramdisk", "devicetree", "trustcache", "kernelca
 
 # macOS 跑过后 rootless-init 给系统目录打了 restricted 标志，ramdisk 里改不了已有目录的属主/权限/时间：
 # 内容照常写入，目录元数据本来就相同，这几类报错不算失败。个别 restricted 文件（如 fairplayd、lskdd）
-# 连打开都不让，ramdisk 里也清不掉标志：不中止，逐个列出（见 _send 的 warn）
+# 连打开都不让，ramdisk 里也清不掉标志：这类文件逐个核对设备上已有的旧文件，大小与要写的一致才放过，
+# 否则中止（见 _tar_batch / _check_unwritten），不让漏写的系统文件被当成成功
+TAR_CANNOT_OPEN = re.compile(r"tar: (.*): Cannot open: Operation not permitted")
 TAR_DIR_META = re.compile(r"tar: .*: (Cannot (utime|change ownership to|change mode to)|Cannot open: Operation not permitted)"
                           r"|tar: Error exit delayed from previous errors")
 
@@ -58,6 +60,7 @@ class Ramdisk:
         self._bulk_ok = None      # None 未尝试；True 可用；False 起不来，改用普通 SSH
         self._bulk_lock = threading.Lock()
         self.device_ecid = None   # 设备 ECID（16 位小写十六进制），DFU 或 ramdisk 内读取
+        self.last_unwritten = []  # 上一次流式写入里 tar 打不开（restricted）的文件
         self._ssh_base = [
             ctx.tool("sshpass"), "-p", self.password, "ssh",
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -195,6 +198,10 @@ class Ramdisk:
             log.log("ramdisk 启动链已发送，等待 SSH 就绪…")
             # iBoot panic / 启动链没接上时设备会回到 DFU（LLB=dfu），回到 DFU 就重发
             if self.wait_ssh(boot=True, back_to_dfu=attempt < 2):
+                if getattr(self.ctx, "generation_switched", False):
+                    # 本进程之前读到的系统/分区记录属于另一代（另一台同型号设备或刷机前），不能接着用
+                    log.die("设备代次已切换（另一台设备或刷过机），本次读到的记录已过时；"
+                            "ramdisk 已就绪，请重新运行同一命令")
                 return
             log.log("设备回到 DFU（iBoot panic 或启动链未生效），重发启动链…")
 
@@ -358,6 +365,8 @@ class Ramdisk:
         device = f"/dev/disk0s1s{slice_no}"
         self.check_mountpoint(device, mountpoint)
         if protected:
+            if not ro:
+                self._before_rw_mount(slice_no)
             self.sh(f'/sbin/mount | grep -q "{device} on {mountpoint}" || '
                     f'{{ /sbin/mount_apfs -o protect {device} {mountpoint} || '
                     f'/sbin/mount_apfs {device} {mountpoint}; }}')
@@ -413,9 +422,10 @@ class Ramdisk:
     def ready(self):
         """ramdisk 是否已在运行且 SSH 可登录。不引导、不等待；成功时登记为当前会话。
 
-        只验 SSH 能登录不够：装好的系统（如 iOS16 第二系统）自带 OpenSSH + 同样的 alpine
-        密码，会被误认成恢复 ramdisk，后续挂 /mnt1 立刻失败。ramdisk 的根是内存盘
-        （/dev/md... on /），真实系统的根是 APFS，用这条区分。"""
+        只验 SSH 能登录不够：要排除连到的是装好的系统而不是恢复 ramdisk（旧版装的越狱系统曾在 22 端口
+        跑 OpenSSH、root 口令也是 alpine，会被误认成 ramdisk，后续挂 /mnt1 立刻失败）。现在装好的系统
+        只在设备 127.0.0.1:44 上开只认密钥的 SSH，但旧安装仍可能在，所以照旧核对根文件系统：
+        ramdisk 的根是内存盘（/dev/md... on /），真实系统的根是 APFS。"""
         self.start_proxy()
         if not self._alive():
             return False
@@ -481,7 +491,16 @@ class Ramdisk:
     def slices(self):
         return self.sh("ls /dev/disk0s1s*").decode(errors="replace").split()
 
+    def _before_rw_mount(self, slice_no):
+        """读写挂载前：挂的是当前绑定的 System，且流程登记了 ctx.before_system_rw（rootfs 阶段）时先调用它。
+        System 只有读写挂上才会被改写，这里是"第一次写入之前"的统一关口；回调抛错则不挂载。"""
+        hook = getattr(self.ctx, "before_system_rw", None)
+        if hook and slice_no == self.ctx.t.get("mounts", {}).get("system_b"):
+            hook()
+
     def mount(self, slice_no, mnt, ro=False):
+        if not ro:
+            self._before_rw_mount(slice_no)
         opt = "-o ro " if ro else ""
         self.sh(f'/sbin/mount | grep -q "disk0s1s{slice_no} on {mnt}" || '
                 f'/sbin/mount_apfs {opt}/dev/disk0s1s{slice_no} {mnt}')
@@ -730,9 +749,8 @@ class Ramdisk:
                 return out
             lines = [line for line in (err or b"").decode(errors="replace").splitlines() if line.strip()]
             if proc.returncode != 255 and benign and lines and all(benign.search(line) for line in lines):
-                for line in lines:
-                    if "Cannot open" in line:
-                        log.warn(f"{what}：没写进去 {line}")
+                # 没写进去的文件交给调用方核对（_tar_batch），这里只记下
+                self.last_unwritten = [m.group(1) for m in map(TAR_CANNOT_OPEN.search, lines) if m]
                 return out
             if proc.returncode != 255:
                 log.die(f"{what}：设备端失败({proc.returncode})\n{(err or b'').decode(errors='replace')}")
@@ -811,7 +829,10 @@ class Ramdisk:
 
         try:
             if bulk:
+                self.last_unwritten = []
                 self._send(remote, feed, f"流式写入 {root} → {dest}", benign=TAR_DIR_META)
+                for rel in self.last_unwritten:
+                    self._check_unwritten(root, rel, dest)
             else:
                 proc = subprocess.Popen(self._ssh_base + [remote], stdin=subprocess.PIPE,
                                         stderr=subprocess.PIPE)
@@ -826,6 +847,68 @@ class Ramdisk:
                     log.die(f"流式写入失败: {root} → {dest}\n" + (problem or err.decode(errors="replace")))
         finally:
             os.unlink(listing.name)
+
+    def _check_unwritten(self, root, rel, dest):
+        """tar 打不开的 restricted 文件：设备上的旧文件和要写的大小一致才放过（多为同一版本），否则中止。"""
+        local = os.path.join(root, rel)
+        if os.path.isdir(local) and not os.path.islink(local):
+            log.warn(f"写入 → {dest}：目录 {rel} 打不开（restricted），保留设备上的原目录")
+            return
+        try:
+            want = os.lstat(local).st_size
+            have = int(self.sh(f"ls -ln {shlex.quote(dest + '/' + rel)}", check=False).split()[4])
+        except (OSError, IndexError, ValueError):
+            have, want = None, -1
+        if have != want:
+            try:
+                message = self._restricted_mismatch_message(dest, rel, have, want)
+            except (Exception, SystemExit):   # 拼报错时再出错（如连接已断）不能盖住真正的原因
+                message = (f"写入 → {dest}：{rel} 没写进去（Operation not permitted，restricted 文件），"
+                           f"设备上的旧文件大小 {have} 与要写的 {want} 不一致；干净重装 System（slots install），"
+                           "或在 ramdisk 里 chflags norestricted 后删掉该文件再重跑")
+            log.die(message)
+        log.warn(f"写入 → {dest}：{rel} 没写进去（restricted），设备上已有同大小的旧文件，保留")
+
+    def _restricted_mismatch_message(self, dest, rel, have, want):
+        """restricted 文件写不进、旧文件又和要写的不一样时的报错：说明原因和两种处理办法。"""
+        path = f"{dest}/{rel}"
+        mounts = self.sh("/sbin/mount", check=False).decode(errors="replace")
+        device = mountpoint = None
+        for line in mounts.splitlines():           # dest 所在的挂载（取最长的挂载点前缀）
+            if " on " not in line:
+                continue
+            dev, rest = line.split(" on ", 1)
+            point = rest.split(" (", 1)[0]
+            if (dest == point or dest.startswith(point.rstrip("/") + "/")) and \
+                    (mountpoint is None or len(point) > len(mountpoint)):
+                device, mountpoint = dev, point
+        slot = getattr(self.ctx, "slot", None)
+        sid = slot["id"] if slot else "<编号>"
+        system = slot["system"] if slot else "N"
+        cli = shlex.quote(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "refract.py"))
+        python = shlex.quote(sys.executable or "python3")       # sudo 时要用同一个解释器（.venv），不能退回系统 Python
+        lines = [
+            f"写入 → {dest}：{rel} 没写进去（Operation not permitted），设备上的旧文件大小 {have} 与要写的 {want} 不一致，中止。",
+            "原因：这个 System 卷以前启动过，系统给系统文件打了 restricted（SIP）标志；ramdisk 内核同样拦这类文件的写入，"
+            "tar 覆盖不了，旧文件又和这次要写的版本不同，留着它系统会不完整。",
+            "处理办法（任选其一）：",
+            f"  1. 干净重装（推荐）：删卷重建 s{system}（System）后重写，旧文件和标志随卷一起清掉。",
+            f"       sudo {python} {cli} slots install {sid}",
+            "     注意：这会连 Data 一起重建（用户数据清空）；要保留 Data 可加 --keep-data（实验性，未在设备上验证）。",
+            "  2. 在 ramdisk 里清掉这个文件的标志并删掉它，再重跑本阶段。ramdisk 内核没放行 rootless 时 chflags 也会被拒"
+            "（Operation not permitted），那就只能用办法 1。",
+            f"     设备要在 ramdisk 里（不在就先跑 sudo {python} {cli} ramdisk）；本机另开终端执行 "
+            f"{shlex.quote(self.ctx.tool('iproxy'))} {self.port}:22 转发端口，再执行：",
+        ]
+        quoted = shlex.quote(path)
+        if device and mountpoint:
+            remote = (f"/sbin/mount | grep -q '^{device} on {mountpoint} ' || /sbin/mount_apfs {device} {mountpoint}; "
+                      f"chflags norestricted,noschg,nouchg {quoted} && rm -f {quoted}; /sbin/umount {mountpoint}")
+        else:
+            remote = f"chflags norestricted,noschg,nouchg {quoted} && rm -f {quoted}"
+            lines.append("     （没认出 System 的挂载点：先把它读写挂回原来的位置）")
+        lines.append(f"       ssh -p {self.port} root@127.0.0.1 {shlex.quote(remote)}   # 口令 {self.password}")
+        return "\n".join(lines)
 
     def _send_big(self, root, rel, st, dest, uid, gid, tool, progress=None):
         """大文件按块写：每块用 dd 写到对应偏移，断了只重发这一块。最后补属主、权限、时间，

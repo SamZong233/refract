@@ -32,7 +32,28 @@ ACTIVATE = "usr/libexec/refract-ios-activate"
 APSID = "usr/libexec/refract-apsid.dylib"
 ACTIVATE_PLIST = "System/Library/LaunchAgents/com.refract.ios.activate.plist"
 APSD_WATCH_PLIST = "System/Library/LaunchDaemons/com.refract.ios.apsd-identity.plist"
-IDENTITY_DIR = "private/var/db/refract-ios-identity"      # refract-ios-activate 导出身份，apsd 的钩子读
+# 激活私钥（能冒充这台 iPad 连 APNs）不能留在 uid 501 读得到的地方（审计 D6）：
+#   - IDENTITY_DIR 只是投递目录（归 501、700）：refract-ios-activate 必须在用户会话域里跑才拿得到钥匙串里的身份，
+#     只能写到 501 能写的地方；
+#   - 系统域任务 com.refract.ios.apsd-identity 监视投递目录，一有文件就用 rename 搬进 IDENTITY_ROOT
+#     （root 700、文件 root 600；不跟随符号链接、拒绝硬链接），内容变了才重启 apsd；
+#   - apsd 的钩子 refract-apsid.dylib（以 root 跑）只读 IDENTITY_ROOT。
+# 残留风险：私钥在投递目录里停留到 launchd 触发搬运为止（通常不到 1 秒），这段时间同一用户的其他进程读得到。
+IDENTITY_DIR = "private/var/db/refract-ios-identity"
+IDENTITY_ROOT = "private/var/db/refract-ios-identity-root"
+MOVE_SCRIPT = (
+    f'src=/{IDENTITY_DIR}; dst=/{IDENTITY_ROOT}; umask 077; changed=0; '
+    'mkdir -p "$dst" && /usr/sbin/chown root:wheel "$dst" && /bin/chmod 700 "$dst" || exit 1; '
+    'for f in cert.der key.der; do '
+    '[ -e "$src/$f" ] || [ -L "$src/$f" ] || continue; '
+    '/bin/mv -f "$src/$f" "$dst/.$f.new" || continue; '
+    'if [ -L "$dst/.$f.new" ] || [ ! -f "$dst/.$f.new" ] || [ "$(/usr/bin/stat -f %l "$dst/.$f.new")" != 1 ]; '
+    'then /bin/rm -f "$dst/.$f.new"; continue; fi; '
+    '/usr/sbin/chown -h root:wheel "$dst/.$f.new" && /bin/chmod -h 600 "$dst/.$f.new" || { /bin/rm -f "$dst/.$f.new"; continue; }; '
+    'if /usr/bin/cmp -s "$dst/.$f.new" "$dst/$f"; then /bin/rm -f "$dst/.$f.new"; '
+    'else /bin/mv -f "$dst/.$f.new" "$dst/$f" && changed=1; fi; '
+    'done; '
+    '[ "$changed" = 1 ] && /bin/launchctl kickstart -k system/com.apple.apsd; exit 0')
 ACTIVATE_ENTITLEMENTS = plistlib.dumps({"keychain-access-groups": ["lockdown-identities"],
                                         "com.apple.private.system-keychain": True})
 MAD_SRC, FPD_SRC = "usr/libexec/mobileactivationd", "usr/sbin/fairplayd.A2"
@@ -139,7 +160,9 @@ def build(ctx):
     stubs.parent.mkdir(parents=True)
     sdk = subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"], check=True, capture_output=True,
                          text=True).stdout.strip()
-    subprocess.run(["clang", "-isysroot", sdk, "-arch", "arm64", "-mmacosx-version-min=12.0", "-O1", "-dynamiclib",
+    # A8X 没有 LSE、PAC、fp16 运算：按 A8 生成代码（同 ipados.CLANG_A8）
+    subprocess.run(["clang", "-isysroot", sdk, "-arch", "arm64", "-mcpu=apple-a8", "-mmacosx-version-min=12.0", "-O1",
+                    "-dynamiclib",
                     "-install_name", "/" + STUBS, str(SRC), "-framework", "Foundation", "-framework", "Security", "-o", str(stubs)], check=True)
     stubs.chmod(0o755)
     hashes = [ios_binary.sign(stubs, identifier="com.refract.ios-stubs")]
@@ -165,7 +188,8 @@ def build(ctx):
             hashes.append(ios_binary.sign(binary, entitlements, identifier=identifier))
     for src, dst, extra in ((ACTIVATE_SRC, ACTIVATE, []), (APSID_SRC, APSID, ["-dynamiclib", "-install_name", "/" + APSID])):
         out = root / dst
-        subprocess.run(["clang", "-isysroot", sdk, "-arch", "arm64", "-mmacosx-version-min=12.0", "-O1", "-fobjc-arc", *extra,
+        subprocess.run(["clang", "-isysroot", sdk, "-arch", "arm64", "-mcpu=apple-a8", "-mmacosx-version-min=12.0",
+                        "-O1", "-fobjc-arc", *extra,
                         str(src), "-framework", "Foundation", "-framework", "Security", "-o", str(out)], check=True)
         out.chmod(0o755)
     hashes.append(ios_binary.sign(root / ACTIVATE, ACTIVATE_ENTITLEMENTS, identifier="com.refract.ios-activate"))
@@ -176,9 +200,9 @@ def build(ctx):
         KeepAlive={"SuccessfulExit": False}, ThrottleInterval=60,       # 没网等原因失败就隔一分钟再试，成功后不再跑
         StandardErrorPath="/private/var/tmp/refract-ios-activate.log")))
     (root / APSD_WATCH_PLIST).parent.mkdir(parents=True, exist_ok=True)
-    (root / APSD_WATCH_PLIST).write_bytes(plistlib.dumps(dict(            # 身份文件有变化（首次激活后）就重启 apsd，让钩子读到
-        Label="com.refract.ios.apsd-identity", WatchPaths=["/" + IDENTITY_DIR],
-        ProgramArguments=["/bin/launchctl", "kickstart", "-k", "system/com.apple.apsd"])))
+    (root / APSD_WATCH_PLIST).write_bytes(plistlib.dumps(dict(            # 投递目录有文件就搬进 root 专用目录，内容变了才重启 apsd
+        Label="com.refract.ios.apsd-identity", WatchPaths=["/" + IDENTITY_DIR], RunAtLoad=True,
+        ProgramArguments=["/bin/sh", "-c", MOVE_SCRIPT])))
     (root / MAD_PLIST).write_bytes(plistlib.dumps(_agent(
         "com.refract.ios.activationd", MAD, "mobileactivationd", [b"com.refract.ios.activationd"], "refract-ios-mad")))
     (root / FPD_PLIST).write_bytes(plistlib.dumps(_agent(
@@ -208,8 +232,11 @@ def install(ctx):
     # 守护进程以登录用户（uid 501）在用户域里跑：SEP 引用密钥只在用户会话域里能建，所以状态目录归 501
     dirs = " ".join(f"/mnt6/private/var/{d}" for d in STATE_DIRS)
     ctx.ssh.sh(f"mkdir -p {dirs} && /usr/sbin/chown -R 501:20 {dirs}")
-    ident = f"/mnt6/{IDENTITY_DIR}"                    # 身份文件目录：501 写、root（apsd）读
+    ident = f"/mnt6/{IDENTITY_DIR}"                    # 投递目录：501 写，root 任务立即搬走
     ctx.ssh.sh(f"mkdir -p {ident} && /usr/sbin/chown 501:20 {ident} && chmod 700 {ident}")
+    ident_root = f"/mnt6/{IDENTITY_ROOT}"              # 私钥的落点：只有 root 能读（apsd 钩子以 root 读）
+    ctx.ssh.sh(f"mkdir -p {ident_root} && /usr/sbin/chown 0:0 {ident_root} && chmod 700 {ident_root}")
+    # 旧版直接把 key.der/cert.der 留在投递目录里：搬走由开机时 RunAtLoad 的同一任务完成
     # MSUDataAccessor 按 DT 的 boot-objects-path 找 apticket；Preboot 不挂载，票据放在系统卷里的同名目录
     caches = f"/mnt6/System/Volumes/Preboot/{BOOT_OBJECTS}/System/Library/Caches"
     ctx.ssh.sh(f"mkdir -p {caches}")

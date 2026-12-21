@@ -11,10 +11,13 @@ swift_retain/swift_release、objc_retain/release、CFRetain/Release、os_unfair_
 - 内存序照搬：acquire -> LDAXR，release -> STLXR；不改 NZCV（比较用 EOR+CBNZ）；LDXR 与 STXR 之间不访存；
   CASP 比较失败时把读到的值原样 STXP 回去，保证返回的旧值是原子读到的（同 LLVM 无 LSE 时的展开）；
 - 临时寄存器：先找确定已死的（保守活跃性分析：文本分析与 capstone 的读集合取并集，800 条内看不完一律当活着），
-  不够就保存在 sp-144 以下（避开 128 字节红区，sp 保持 16 对齐），保存/恢复都在 LDXR/STXR 区间外；
+  不够就保存在 sp-128 以下（一个/两个寄存器在 sp-144 起，三个在 sp-160 起；不碰 128 字节红区，sp 保持 16 对齐），保存/恢复都在 LDXR/STXR 区间外；
 - FCMP(E) Hn,Hm -> 存 q30/q31，FCVT 成单精度再 FCMP(E)，恢复（半精度转单精度精确；FPCR.FZ16=0 时 NZCV/FPSR 相同）；
   FMOV Hd,#imm -> MOVZ Wt,#位模式 ; FMOV Sd,Wt（同样清掉 Vd 其余位）；
-- 跳板放在代码映射里不属于任何节的全零区（>= 256 字节，前留 0x20、后留 0x10），离原指令 ±120 MiB 以内；放不下就不改。
+- 跳板放在可执行映射里、镜像 __TEXT 段之内、不属于镜像头或任何节的全零区（段内对齐填充；>= 256 字节，前留 0x20、后留 0x10），
+  离原指令 ±120 MiB 以内；缓存元数据区一概不用；放不下就不改（这些指令照旧陷入内核模拟，结果正确、只是慢）。
+- 放置率：每次构建都在日志里打一行"找到/放下"（LSE 与 FP16 分开，另列没放下最多的镜像），并写进
+  macos-userland.json 的 dsc.patch_reports.lse_tramp；任一类放下率低于 PLACED_WARN 时打警告（空闲区不够或寄存器不够）。
 同一"形状"（指令种类、宽度、内存序、寄存器、临时/保存寄存器）生成的跳板除回跳外逐字相同；tools/lse_tramp/ 按形状逐一
 对照真指令（Apple Silicon Mac）与内核模拟（A8X）、并发计数/锁、CASP 双计数，见 docs/j81/macos12.md。
 """
@@ -26,6 +29,8 @@ import struct
 from multiprocessing import get_context
 
 import numpy as np
+
+from core import log
 
 # ---------------------------------------------------------------- 处理范围
 FRAMEWORKS = set("""CoreFoundation Foundation AppKit CoreGraphics QuartzCore CoreText ImageIO IOSurface Metal CoreVideo CoreMedia MediaToolbox
@@ -125,47 +130,78 @@ def images(cache):
 
 
 def free_zones(cache, minimum=256, grain=64):
-    """代码映射里不属于任何镜像头或节的全零区。"""
+    """可放跳板的全零区：只取可执行映射里、某个镜像 __TEXT 段范围之内、又不属于该镜像头（含加载命令）或任何节的部分，
+    即各镜像 __TEXT 段里节与节之间、末节到段尾的对齐填充。缓存头、映射/镜像表、路径串、预建加载器等元数据
+    （主缓存与子缓存第一个映射开头、镜像段之外）一概不用，哪怕其中有成片的零。结果按地址排序，确定性不变。"""
     import bisect
     m = cache.f[0]
     io, ic = struct.unpack_from("<II", m, 0x18)
     if not io:
         io, ic = struct.unpack_from("<II", m, 0x1C0)
-    sec = []
-    for a in {struct.unpack_from("<Q", m, io + 32 * i)[0] for i in range(ic)}:
+    sec, text = [], []
+    for a in sorted({struct.unpack_from("<Q", m, io + 32 * i)[0] for i in range(ic)}):
         f, o = cache.loc(a)
+        if f is None:
+            continue
         nc, sz = struct.unpack_from("<II", f, o + 16)
         sec.append((a, a + 32 + sz))
         p = o + 32
         for _ in range(nc):
             c, l = struct.unpack_from("<II", f, p)
             if c == 0x19:
+                name = bytes(f[p + 8:p + 24]).rstrip(b"\0")
+                vmaddr, vmsize = struct.unpack_from("<QQ", f, p + 24)
+                initprot = struct.unpack_from("<i", f, p + 60)[0]
+                if name == b"__TEXT" and initprot & 4:
+                    text.append((vmaddr, vmaddr + vmsize))
                 for j in range(struct.unpack_from("<I", f, p + 64)[0]):
                     b, s = struct.unpack_from("<QQ", f, p + 72 + 80 * j + 32)
                     sec.append((b, b + s))
             p += l
-    us = []
-    for a, b in sorted(sec):
-        if us and a <= us[-1][1]:
-            us[-1][1] = max(us[-1][1], b)
-        else:
-            us.append([a, b])
-    ks = [a for a, _ in us]
+
+    def merged(spans):
+        out = []
+        for a, b in sorted(spans):
+            if out and a <= out[-1][1]:
+                out[-1][1] = max(out[-1][1], b)
+            else:
+                out.append([a, b])
+        return out
+
+    us, text = merged(sec), merged(text)
+    ks, tks = [a for a, _ in us], [a for a, _ in text]
 
     def covered(a, b):
         i = bisect.bisect_right(ks, a) - 1
         return (i >= 0 and us[i][1] > a) or (i + 1 < len(us) and us[i + 1][0] < b)
 
+    def inside_text(a, b):
+        """[a, b) 与各 __TEXT 段的交集。"""
+        i = max(bisect.bisect_right(tks, a) - 1, 0)
+        out = []
+        while i < len(text) and text[i][0] < b:
+            lo, hi = max(a, text[i][0]), min(b, text[i][1])
+            if hi > lo:
+                out.append((lo, hi))
+            i += 1
+        return out
+
     out = []
-    for b, s, o, f in cache.code:
-        g = grain // 4
-        w = np.frombuffer(f, dtype="<u4", count=s // 4, offset=o)
-        z = (w[:len(w) // g * g].reshape(-1, g) == 0).all(1)
-        idx = np.flatnonzero(np.diff(np.r_[0, z.astype(np.int8), 0]))
-        for x, y in zip(idx[::2], idx[1::2]):
-            a, e = b + grain * int(x), b + grain * int(y)
-            if e - a >= minimum and not covered(a, e):
-                out.append([a, e])
+    for f in cache.f:
+        mo, mc = struct.unpack_from("<II", f, 0x10)
+        for k in range(mc):
+            b, s, o, _maxprot, initprot = struct.unpack_from("<QQQII", f, mo + 32 * k)
+            if not initprot & 4:                        # 只用可执行映射
+                continue
+            g = grain // 4
+            w = np.frombuffer(f, dtype="<u4", count=s // 4, offset=o)
+            z = (w[:len(w) // g * g].reshape(-1, g) == 0).all(1)
+            idx = np.flatnonzero(np.diff(np.r_[0, z.astype(np.int8), 0]))
+            for x, y in zip(idx[::2], idx[1::2]):
+                for a, e in inside_text(b + grain * int(x), b + grain * int(y)):
+                    if e - a >= minimum and not covered(a, e):
+                        out.append([a, e])
+    out.sort()
     return out
 
 
@@ -268,10 +304,12 @@ def gen(d, tmp, spill):
     sz = d.get("size", 3 if sf else 2)
     a = Asm()
 
+    # 保存区全在 old_sp-128（红区底）以下：一个寄存器 [-144,-136)，两个 [-144,-128)，
+    # 三个 stp [-160,-144) + str [-144,-136)（sp 先减 160，str 偏移 +16）。sp 始终 16 对齐。
     def save():
         if len(spill) == 3:
-            a.w(0xA9800000 | ((-18) & 0x7F) << 15 | spill[1] << 10 | 31 << 5 | spill[0])
-            a.w(0xF9000000 | (2 << 10) | 31 << 5 | spill[2])
+            a.w(0xA9800000 | ((-20) & 0x7F) << 15 | spill[1] << 10 | 31 << 5 | spill[0])   # stp a, b, [sp, #-160]!
+            a.w(0xF9000000 | (2 << 10) | 31 << 5 | spill[2])                                # str c, [sp, #16]
         elif len(spill) == 2:
             a.w(0xA9800000 | ((-18) & 0x7F) << 15 | spill[1] << 10 | 31 << 5 | spill[0])
         elif spill:
@@ -279,8 +317,8 @@ def gen(d, tmp, spill):
 
     def restore():
         if len(spill) == 3:
-            a.w(0xF9400000 | (2 << 10) | 31 << 5 | spill[2])
-            a.w(0xA8C00000 | (18 & 0x7F) << 15 | spill[1] << 10 | 31 << 5 | spill[0])
+            a.w(0xF9400000 | (2 << 10) | 31 << 5 | spill[2])                                # ldr c, [sp, #16]
+            a.w(0xA8C00000 | (20 & 0x7F) << 15 | spill[1] << 10 | 31 << 5 | spill[0])      # ldp a, b, [sp], #160
         elif len(spill) == 2:
             a.w(0xA8C00000 | (18 & 0x7F) << 15 | spill[1] << 10 | 31 << 5 | spill[0])
         elif spill:
@@ -567,9 +605,58 @@ def analyse(va):
 
 
 # ---------------------------------------------------------------- 计划与写入
-def plan(paths, processes=None):
+PLACED_WARN = 0.95          # 任一类（LSE / FP16）放下率低于它就警告
+WORST = 10                  # 统计里列出没放下最多的几个镜像
+last_report = None          # 最近一次 apply 的放置统计（userland 收进 macos-userland.json）
+
+
+def _stats(found, placed, unsupported, sites):
+    """放置统计（可写进 JSON）：LSE 与 FP16 分开计数，另列没放下最多的镜像。
+    found：analyse 认出的全部；placed：放下的；unsupported：认出是 LSE 但没法安全改写的（sp 基址又要往栈上保存寄存器）。"""
+    out = {k: {"found": 0, "placed": 0, "no_zone": 0} for k in ("lse", "fp16")}
+    out["lse"]["no_register"] = len(unsupported)
+    out["lse"]["found"] += len(unsupported)
+    per = {}
+
+    def image(va):
+        return per.setdefault(sites[va], {"lse": [0, 0], "fp16": [0, 0]})
+
+    for va in unsupported:
+        image(va)["lse"][0] += 1
+    for va, _, kind, *_ in found:
+        out[kind]["found"] += 1
+        image(va)[kind][0] += 1
+    for va, kind in placed:
+        out[kind]["placed"] += 1
+        image(va)[kind][1] += 1
+    for k in ("lse", "fp16"):
+        s = out[k]
+        s["no_zone"] = s["found"] - s["placed"] - s.get("no_register", 0)
+        s["ratio"] = round(s["placed"] / s["found"], 4) if s["found"] else 1.0
+    missed = sorted(((sum(c[0] - c[1] for c in v.values()), p, v) for p, v in per.items()), key=lambda t: (-t[0], t[1]))
+    out["worst_images"] = [{"image": p, "missed": m, **v} for m, p, v in missed[:WORST] if m]
+    return out
+
+
+def _log_stats(s):
+    lse, fp16 = s["lse"], s["fp16"]
+    log.log(f"lse_tramp 放置：LSE/CAS/CASP {lse['placed']}/{lse['found']}（{lse['ratio']:.1%}；没放下：无空闲区 "
+            f"{lse['no_zone']}、无可用寄存器 {lse['no_register']}），FP16 {fp16['placed']}/{fp16['found']}"
+            f"（{fp16['ratio']:.1%}；无空闲区 {fp16['no_zone']}）")
+    worst = "；".join(f"{w['image'].rsplit('/', 1)[-1]} 差 {w['missed']}（LSE {w['lse'][1]}/{w['lse'][0]}、"
+                     f"FP16 {w['fp16'][1]}/{w['fp16'][0]}）" for w in s["worst_images"][:5])
+    if worst:
+        log.log(f"lse_tramp 没放下最多的镜像：{worst}")
+    low = [name for name, k in (("LSE/CAS/CASP", lse), ("FP16", fp16)) if k["ratio"] < PLACED_WARN]
+    if low:
+        log.warn(f"!!! lse_tramp：{'、'.join(low)} 放下率低于 {PLACED_WARN:.0%}，没放下的指令仍陷入内核模拟（约 450 ns 一条），"
+                 f"界面会明显变慢；检查空闲区（free_zones）是否被前面的 DSC 补丁占用，或缓存版本是否变了")
+
+
+def plan(paths, processes=None, stats=None):
     """返回 [(va, 原指令, 跳转指令, 跳板地址, 跳板各字, 种类, 解码, 临时寄存器信息, 镜像路径)]（先 LSE/CAS/CASP，后 FP16）。
-    临时寄存器信息：LSE 为 (临时寄存器, 其中需保存到栈上的)，FP16 为 (FMOV 用的通用寄存器, 是否保存)。"""
+    临时寄存器信息：LSE 为 (临时寄存器, 其中需保存到栈上的)，FP16 为 (FMOV 用的通用寄存器, 是否保存)。
+    给了 stats（dict）就填入放置统计（见 _stats）。"""
     cache = Cache(paths)
     sites = {}
     for path, secs in images(cache):
@@ -586,7 +673,10 @@ def plan(paths, processes=None):
                 sites[b + 4 * int(i)] = path
     order = sorted(sites, key=lambda va: (tier(sites[va]), va))
     with get_context("spawn").Pool(processes or os.cpu_count(), initializer=_init, initargs=(list(paths),)) as pool:
-        found = [r for r in pool.map(analyse, order, chunksize=64) if r]
+        results = pool.map(analyse, order, chunksize=64)
+    found = [r for r in results if r]
+    # analyse 返回 None 的：多数是掩码误中（解码不出），其余是认出的 LSE 但没法安全改写（计入"没放下"）
+    unsupported = [va for va, r in zip(order, results) if r is None and decode(cache.word(va)) is not None]
     found = [r for r in found if r[2] == "lse"] + [r for r in found if r[2] == "fp16"]
     zones = free_zones(cache)
     head, tail, used = 0x20, 0x10, {}
@@ -596,17 +686,25 @@ def plan(paths, processes=None):
         size = 4 * len(a.items)
         z = min((z for z in zones if abs(z[0] - va) < 120 << 20 and z[1] - tail - (z[0] + head + used.get(z[0], 0)) >= size),
                 key=lambda z: abs(z[0] - va), default=None)
-        if z is None:
+        if z is None:                               # 附近没有放得下的空闲区：不改，计入统计
             continue
         blk = z[0] + head + used.get(z[0], 0)
         used[z[0]] = used.get(z[0], 0) + (size + 15) // 16 * 16
         out.append((va, w, enc_b(va, blk), blk, a.words(blk, va + 4), kind, d, x, sites[va]))
+    if stats is not None:
+        stats.update(_stats(found, [(r[0], r[5]) for r in out], unsupported, sites))
     return out
 
 
 def apply(paths):
-    """DSC 补丁入口（同 patch_words 的约定）：返回 [(文件, 偏移)]。已经换过的指令不再是 LSE/FP16，不会重复处理。"""
-    sites = plan(paths)
+    """DSC 补丁入口（同 patch_words 的约定）：返回 [(文件, 偏移)]。已经换过的指令不再是 LSE/FP16，不会重复处理。
+    放置统计打进构建日志，并留在 last_report 给 userland 写进报告。"""
+    global last_report
+    last_report = None
+    stats = {}
+    sites = plan(paths, stats=stats)
+    _log_stats(stats)
+    last_report = stats
     cache = Cache(paths, write=True)
     changed = []
     for va, old, jump, blk, words, *_ in sites:

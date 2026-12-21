@@ -16,8 +16,10 @@ import os
 import shutil
 import stat
 import subprocess
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from struct import error as struct_error
 
 from core import decmpfs, log
 from patches.lib import arm64e
@@ -104,18 +106,27 @@ def _dsc(src, out, extra=()):
     dst.mkdir(parents=True, exist_ok=True)
     names = _dsc_names(src)
     for name in names:
+        (dst / name).unlink(missing_ok=True)          # 刷新时覆盖旧层：先删，不依赖原文件权限
         shutil.copyfile(src / DYLD / name, dst / name)
     paths = [str(dst / n) for n in names]
     stats = arm64e.dsc_rewrite(paths)
+    reports = {}
     for module in _dsc_modules(extra):
         module.apply(paths)
+        # 补丁模块可选地留下本次的统计（如 lse_tramp 的跳板放置率），写进 macos-userland.json 的 dsc.patch_reports
+        report = getattr(module, "last_report", None)
+        if report is not None:
+            reports[module.__name__.rsplit(".", 1)[-1]] = report
+    if reports:
+        stats["patch_reports"] = reports
     hashes = [arm64e.dsc_resign(p).hex() for p in paths]
     mismatch = [f"{DYLD}/{n}" for n in names if not _recompress(src / DYLD / n, dst / n)]
     return stats, hashes, mismatch
 
 
 def _dsc_modules(extra):
-    """DSC 补丁模块：系统层的，加设备层的（ports 的 dsc_patches）。apply 都是 patch_words，已打过的跳过。"""
+    """DSC 补丁模块：系统层的，加设备层的（ports 的 dsc_patches）。每次都在刚从原版拷来、改写过的缓存上按顺序打
+    （补丁变了整套重做，见 _refresh），不依赖"已打过的跳过"。"""
     return [skylight, metal, coremedia, universal_control, *(importlib.import_module(m) for m in extra)]
 
 
@@ -222,36 +233,138 @@ def _digest(modules):
     return hashlib.sha256(b"".join(Path(f).read_bytes() for f in files)).hexdigest()
 
 
+def _stable_repr(value, depth=0):
+    """常量的确定性表示（跨进程、跨机器不变）：标量、元组/列表、字典、集合（排序后）；其他类型（函数、正则、类等）返回 None。"""
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return repr(value)
+    if depth > 8:
+        return None
+    if isinstance(value, (tuple, list)):
+        items = [_stable_repr(v, depth + 1) for v in value]
+        return None if None in items else f"{type(value).__name__}({','.join(items)})"
+    if isinstance(value, (set, frozenset)):
+        items = [_stable_repr(v, depth + 1) for v in value]
+        return None if None in items else f"set({','.join(sorted(items))})"
+    if isinstance(value, dict):
+        items = [(_stable_repr(k, depth + 1), _stable_repr(v, depth + 1)) for k, v in value.items()]
+        if any(k is None or v is None for k, v in items):
+            return None
+        return f"dict({','.join(sorted(f'{k}:{v}' for k, v in items))})"
+    return None
+
+
+def _module_constants(module):
+    """模块里全大写的公开常量（含从别处 import 进来的，如 native_rotation 的 DISPLAY_ROTATION、
+    metal_compiler 的 MTLCOMPILER_31001）：它们的值定义在别的文件里（ipados.py），只哈希补丁模块源码看不到改动。"""
+    parts = []
+    for name in sorted(vars(module)):
+        if name.startswith("_") or not name.isupper():
+            continue
+        text = _stable_repr(vars(module)[name])
+        if text is not None:
+            parts.append(f"{name}={text}")
+    return "\n".join(parts).encode()
+
+
+def _dsc_digest(extra):
+    """DSC 部分的标记：补丁模块，加上它们共用的改写/打补丁代码（arm64e.dsc_rewrite、dyld_cache.patch_words），
+    再加上各补丁模块用到的常量值（_module_constants）：改 ipados.DISPLAY_ROTATION、MTLCOMPILER_31001 这类定义在
+    别处的值也要整套重做 DSC，否则屏幕方向（SkyLight 开机角度）与触摸/iBEC 不一致、Metal 指向旧的编译器路径。
+    只取值、不取定义它们的整个源文件（ipados.py 改别的东西不必重做 DSC）；模块已由 _dsc_modules 导入，这里不新增导入。"""
+    import hashlib
+    from patches.lib import dyld_cache
+    modules = _dsc_modules(extra)
+    h = hashlib.sha256(_digest([*modules, arm64e, dyld_cache]).encode())
+    for module in modules:
+        h.update(module.__name__.encode() + b"\0" + _module_constants(module) + b"\0")
+    return h.hexdigest()
+
+
 def _fixup_modules():
     import sys
     return [sys.modules[f.__module__] for f in FIXUPS.values()]
 
 
+def _dsc_cdhash(path):
+    """已签好的子缓存当前的 cdhash20（只读，不重签）：SuperBlob 里 CodeDirectory 的 sha256 前 20 字节。"""
+    import hashlib
+    import struct
+    with open(path, "rb") as f:
+        off, size = struct.unpack_from("<QQ", f.read(0x40), 0x28)
+        f.seek(off)
+        sb = f.read(size)
+    _, _, count = struct.unpack_from(">III", sb)
+    for i in range(count):
+        typ, o = struct.unpack_from(">II", sb, 12 + i * 8)
+        if typ == 0:
+            return hashlib.sha256(sb[o:o + struct.unpack_from(">I", sb, o + 4)[0]]).digest()[:20]
+    raise ValueError(f"{path}: 没有 CodeDirectory")
+
+
+def _macho_cdhashes(path):
+    """层里已签好的薄 Mach-O 当前的 [cdhash20]（在副本上算，签名本就对时不改动任何字节）。"""
+    try:
+        return [h for h, _ in arm64e.rehash_macho(bytearray(Path(path).read_bytes()))]
+    except (OSError, ValueError, struct_error):
+        return []
+
+
 def _refresh(src, out, report, extra):
-    """缓存层复用时，补丁变了只更新相关文件：FIXUPS 的文件从原版重写，DSC 补丁在已改写的缓存上补打
-    （patch_words 跳过已打的）并重签。新 cdhash 追加进清单（旧的留着无害）。"""
+    """缓存层复用时，补丁变了只更新相关文件：FIXUPS 的文件从原版重写；DSC 补丁有变则整套 DSC 从原版重做
+    （拷原版 → dsc_rewrite → 全部补丁模块 → 重签 → 压回），不在已打过的缓存上补打——否则改过的跳板/跳转
+    （lse_tramp、gl_renderer 等）已经不是原指令，不会按新代码重新生成。
+    被替换文件的旧 cdhash 从清单里删掉（每个旧文件删一次，同内容的别的文件不受影响），新的追加。"""
     info = json.loads(report.read_text())
-    rows = []
+    rows, stale = [], []
     digest = _digest(_fixup_modules())
     if info.get("fixups") != digest:
         rels = sorted(set(FIXUPS) | set(info.get("fixup_files", ())))   # 撤掉的修补也要从原版还原
+        changed = 0
         for rel in rels:
             if (src / rel).exists():
+                old = [h.hex() for h in _macho_cdhashes(out / rel)] if (out / rel).exists() else []
+                stale += old
                 (out / rel).unlink(missing_ok=True)      # 层里的可执行文件多是只读权限，不能原地覆盖
-                rows += [(h.hex(), kind) for h, kind in _one(src, out, rel, os.lstat(src / rel))[2]]
+                new = [(h.hex(), kind) for h, kind in _one(src, out, rel, os.lstat(src / rel))[2]]
+                rows += new
+                changed += sorted(old) != sorted(h for h, _ in new)
         info["fixups"], info["fixup_files"] = digest, sorted(FIXUPS)
-        log.log(f"用户态改写层：Mach-O 修补有变，重写 {len(rels)} 个文件")
-    modules = _dsc_modules(extra)
-    digest = _digest(modules)
+        # 只有产物真的变了才报“有变”：补丁模块改了注释等不影响字节时，重写结果与原来一致
+        if changed:
+            log.log(f"用户态改写层：Mach-O 修补有变，从原版重写 {len(rels)} 个文件，其中 {changed} 个内容变了")
+        else:
+            log.log(f"用户态改写层：修补模块有改动，从原版重写 {len(rels)} 个文件，内容与原来一致")
+    digest = _dsc_digest(extra)
     if info.get("dsc_patches") != digest:
-        paths = [str(out / DYLD / n) for n in _dsc_names(src)]
-        changed = sorted({path for m in modules for path, _ in m.apply(paths)})
-        rows += [(arm64e.dsc_resign(p).hex(), 2) for p in changed]
+        old = []
+        for n in _dsc_names(src):
+            try:
+                old.append(_dsc_cdhash(out / DYLD / n).hex())
+            except (OSError, ValueError, struct_error):   # 不存在或上次中途失败：没有可删的旧条目
+                pass
+        stale += old
+        dsc_stats, hashes, mismatch = _dsc(src, out, extra)
+        rows += [(h, 2) for h in hashes]
+        info["dsc"] = dsc_stats
+        info["compression_mismatch"] = sorted(
+            [r for r in info.get("compression_mismatch", ()) if not r.startswith(DYLD + "/")] + mismatch)
         info["dsc_patches"] = digest
-        log.log(f"用户态改写层：DSC 补丁有变，补打并重签 {len(changed)} 个子缓存")
-    if rows:
+        changed = len(set(hashes) - set(old))
+        if changed:
+            log.log(f"用户态改写层：DSC 补丁有变，从原版重做 {len(hashes)} 个子缓存并重签，其中 {changed} 个内容变了")
+        else:
+            log.log(f"用户态改写层：DSC 补丁模块有改动，从原版重做 {len(hashes)} 个子缓存，内容与原来一致")
+    if rows or stale:
         cdhashes = out.parent / "macos-cdhashes.txt"
-        cdhashes.write_text(cdhashes.read_text() + "".join(f"{h} {k}\n" for h, k in rows))
+        drop = Counter(stale)
+        kept = []
+        for line in cdhashes.read_text().splitlines():
+            h = line.split()[0] if line.strip() else ""
+            if drop.get(h, 0) > 0:
+                drop[h] -= 1
+                continue
+            kept.append(line + "\n")
+        cdhashes.write_text("".join(kept) + "".join(f"{h} {k}\n" for h, k in rows))
     report.write_text(json.dumps(info, ensure_ascii=False, indent=1))
 
 
@@ -288,7 +401,7 @@ def build(ctx):
     report.write_text(json.dumps({"dsc": dsc_stats, "machos": total, "x86_only": skipped,
                                   "compression_mismatch": mismatch, "fixups": _digest(_fixup_modules()),
                                   "fixup_files": sorted(FIXUPS),
-                                  "dsc_patches": _digest(_dsc_modules(ctx.t.get("dsc_patches", ())))},
+                                  "dsc_patches": _dsc_digest(ctx.t.get("dsc_patches", ()))},
                                  ensure_ascii=False, indent=1))
     log.log(f"改写完成：DSC {dsc_stats['images']} 个镜像，Mach-O {total.get('files', 0)} 个，"
             f"无 arm64e 切片 {len(skipped)} 个，压缩类型与原文件不同 {len(mismatch)} 个")

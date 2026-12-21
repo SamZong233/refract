@@ -5,6 +5,9 @@ loginwindow 的 -[LWKeybagSupport lockKeybagForScreenLock:] 在锁屏时调 MKBL
 pam_aks 起 LocalAuthentication 的 lastatus 查钥匙包状态：锁着就退出码 1，PAM_AUTH_ERR（9），界面报"密码错误"。
 真 Mac 的 sepOS 匹配成功会直接在 SEP 里解开用户包；A8X 的 iOS sepOS 只会解设备包，解不开 macOS 按用户建的包，
 所以锁了就只能输密码。这里把两处 MKBLock 调用换成"返回 0（成功）"，锁屏不再锁钥匙包。
+
+代价（审计 D4，设计如此）：锁屏后用户包仍是解开的，设备包口令又明文存在 /private/var/db/refract-kbtoken，
+checkm8 设备的启动链也无法保护，拿到设备的人能读出 Data——这台机器的 macOS 不提供数据静态保护。
 """
 import struct
 

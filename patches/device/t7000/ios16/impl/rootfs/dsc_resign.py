@@ -22,15 +22,21 @@ def modules(model):
     for module in (telephony, motion):
         if model in getattr(module, "READY_MODELS", (model,)):
             chosen.append(module)
-        elif getattr(module, "__name__", "") not in SKIPPED:
-            SKIPPED.append(module.__name__.rsplit(".", 1)[-1])
+        else:
+            short = module.__name__.rsplit(".", 1)[-1]   # SKIPPED 里存短名，比较也用短名（否则每次都重复追加）
+            if short not in SKIPPED:
+                SKIPPED.append(short)
     return chosen
 
 
-def resign(src, dst, model="N56"):
+def resign(src, dst, model="N56", counts=None):
+    """counts：可选 dict，按模块短名累加 apply() 打上的条数（build 用它核对每个补丁至少落了地）。"""
     data = bytearray(src.read_bytes())
     for module in modules(model):             # 补丁先打，哈希覆盖补丁后的内容
-        module.apply(data, model)
+        done = module.apply(data, model)
+        if counts is not None:
+            short = module.__name__.rsplit(".", 1)[-1]
+            counts[short] = counts.get(short, 0) + (done or 0)
     off, size = struct.unpack_from("<QQ", data, 0x28)
     if off + size != len(data):
         raise ValueError(f"{src.name}: 签名不在文件末尾")
@@ -80,10 +86,14 @@ def resign(src, dst, model="N56"):
 def build(model="N56"):
     """SystemOS cryptex 里的全部子缓存 → dyld4k/（补丁 + 4K 页签名），cdhash 写 cdhashes.txt。"""
     OUT.mkdir(parents=True, exist_ok=True)
-    rows = []
+    rows, counts = [], {}
     for f in sorted((image("cryptex_os") / DYLD).glob("dyld_shared_cache_arm64*")):
-        cdhash, _ = resign(f, OUT / f.name, model)
+        cdhash, _ = resign(f, OUT / f.name, model, counts)
         rows.append(cdhash.hex())
+    # 子缓存是 cryptex 原件，补丁地址要是都没落进任何子缓存，apply() 全返回 0 —— 不能当成功
+    missing = [name for name, n in counts.items() if n == 0]
+    if not rows or missing:
+        raise ValueError(f"dyld cache 补丁在所有子缓存里都没打上: {missing or '没有子缓存'}（{model}）")
     (OUT / "cdhashes.txt").write_text("\n".join(rows) + "\n")
     if SKIPPED:
         from core import log

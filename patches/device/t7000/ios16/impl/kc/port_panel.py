@@ -81,7 +81,7 @@ def personality_check(kernel_path, dt_path):
 
 def build(input_path, output_dir, dt_path):
     """dt_path：本次构建的 N56 设备树（dt 层先于 kc 层生成，在工作目录的 DeviceTree.jsonc）。"""
-    from .transplant.apply import donor_8plus, transplant_kext   # apply.py 由别处维护，延迟导入
+    from .transplant.apply import LEGACY_WEAK, donor_8plus, transplant_kext   # apply.py 由别处维护，延迟导入
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -91,7 +91,7 @@ def build(input_path, output_dir, dt_path):
     for bundle, final in ((CHESTNUT, output_dir / "kernel.port_panel.chestnut.raw"),
                           (PINOT, output_dir / "kernel.port_panel.raw")):
         reports[bundle] = transplant_kext(current, donor, bundle, final, personalities=PERSONALITIES,
-                                          overrides=OVERRIDES, cache_dir=cache)
+                                          overrides=OVERRIDES, cache_dir=cache, verified_weak=LEGACY_WEAK)
         current = final
     report = dict(output_kernel=str(final), personality_check=personality_check(final, dt_path),
                   overrides=len(OVERRIDES), kexts=reports)

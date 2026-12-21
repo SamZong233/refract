@@ -66,6 +66,11 @@ class Tools:
 
     # ---- iBoot 补丁 ----
     def iboot_patch(self, inp, out, bootargs):
+        from .target import BootArgsError, check_bootargs_length
+        try:
+            check_bootargs_length(bootargs, what="最终写进 iBEC 的 boot-args")
+        except BootArgsError as exc:
+            log.die(str(exc))
         run([self._t("iBoot64Patcher"), inp, out, "-b", bootargs, "-n"])
 
     def kairos(self, inp, out, root_part):

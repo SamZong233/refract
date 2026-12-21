@@ -62,6 +62,8 @@ class KcStep(Patch):
         impl = ("patches.lib.kc_expand" if self.step == "kc_expand"
                 else f"patches.device.t7000.ios16.impl.kc.{self.step}")
         module = importlib.import_module(impl)
+        from patches.device.t7000.ios16.impl.kc.transplant.apply import set_donor_ipsw
+        set_donor_ipsw(lambda: ctx.ipsw_input("d21"))   # 施主 IPSW 走 ctx（显式输入 + build 校验），只在缓存缺失时解析
         if self.step == "palera1n":
             from core.jailbreak_mode import selected_mode
             report = module.build(art, ctx.wk(self.step), mode=selected_mode(ctx.t))

@@ -6,6 +6,9 @@ iOS 的 AppleBCMWLANV3 放驱动版本，固件串在父节点 controller 的 "F
 取值改成 IORegistryEntrySearchCFProperty(网卡, "IOService", "FirmwareVersion", NULL, 递归|向上)；
 "FirmwareVersion\\0" 放在重排后腾出的 16 字节里，前面一条 b 跳过。原来缓存选择子的 x22 不再用，
 后两处改成直接 ldr 选择子；网卡节点存进序言已保存、原本闲置的 w24。
+IORegistryEntrySearchCFProperty 返回 +1 引用，这里交给 setFwVersion: 后没有 CFRelease，每次取 Wi-Fi 信息漏一个
+CFString（几十字节）。不补：腾出的空间正好放下 "FirmwareVersion"，原函数里再塞一条调用要另找桩和指令位置，为一个
+短命进程（系统信息报告器，取完就退出）的几十字节不值得多改一段 arm64e 改写过的代码。
 （Locale: Unknown 不改：Mac 驱动 getLOCALE 的国家码表里没有 CN，真 Mac 在国内也是 Unknown。）
 
 蓝牙芯片组名不在 bluetoothd 里改：它存在系统钥匙串里的根密钥等条目按程序 cdhash 设访问控制，改了二进制就读不出，

@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+# 只读：CI 只需要拉代码
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: macos-latest
@@ -11,6 +15,8 @@ jobs:
       matrix:
         python: ["3.10", "3.14"]
     steps:
+      # TODO(安全)：把 actions/checkout、actions/setup-python 固定到完整 commit SHA（tag 可被改指），
+      # 写法如 actions/checkout@<40 位 SHA> # v4；SHA 需要联网从官方仓库核对后填写
       - uses: actions/checkout@v4
       - run: git submodule update --init --depth 1 tools/DyldExtractor
       - uses: actions/setup-python@v5

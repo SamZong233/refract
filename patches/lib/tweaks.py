@@ -7,6 +7,7 @@
   与 CydiaSubstrate，重定 install id 到 <jb_prefix> 下，4K 重签。
 - patch_launchd(stock)：给 /sbin/launchd 插 LC_LOAD_WEAK_DYLIB → SYSTEMHOOK_SYS（System 卷，
   launchd 加载时即可用），返回打补丁后的字节；弱加载保证 systemhook 缺失/坏了 launchd 照常起。
+  已插过会报错；部署前用 has_systemhook(data) 判断，重跑 finalize 时跳过。
 
 systemhook 放 System 卷 SYSTEMHOOK_SYS；ellekit/TweakInject 放 <jb_prefix>（rootless 在
 Data 的 /var/jb，rootful 在 System 根）。设备 bootargs 带 amfi_get_out_of_my_way=1，
@@ -66,6 +67,21 @@ def stage_ellekit(work, jb_prefix, sign):
                 sign(local)
             staged.append((local, dst_rel))
     return staged
+
+
+def has_systemhook(data):
+    """launchd 里是否已有指向 systemhook 的 LC_LOAD_WEAK_DYLIB（上次 finalize 已打过）。"""
+    if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != 0xFEEDFACF:
+        raise ValueError("launchd 不是 arm64 Mach-O")
+    ncmds, = struct.unpack_from("<I", data, 16)
+    name = b"/" + SYSTEMHOOK_SYS.encode()
+    off = 32
+    for _ in range(ncmds):
+        cmd, cs = struct.unpack_from("<II", data, off)
+        if cmd == LC_LOAD_WEAK_DYLIB and name in data[off:off + cs]:
+            return True
+        off += cs
+    return False
 
 
 def patch_launchd(stock):

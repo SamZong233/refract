@@ -22,14 +22,14 @@ iPhone 6，A8 `t7000`，原机系统 iOS 12.5.8，build 16H88。
 | iOS 14.8 | 18H17 | 已接入补丁链，未构建、未上机 | 见下 |
 | iOS 13.7 | 17H35 | 已接入补丁链，未构建、未上机 | 见下 |
 
-13、14、15 没有 N61 / N71 的 IPSW，也没有 iPhone 6 可上机，KC、DT、rootfs 只做过静态与补丁清单检查。
+13、14、15 没有 N61 / N71 的 IPSW，也没有 iPhone 6 可上机，KC、DT、rootfs 只做过静态与补丁清单检查。这三个目标在 `ports/n61.py` 里标了 `"experimental": True`：除了 `list` 和 `--dry-run`，各阶段都要加 `--allow-experimental` 才会执行（GUI 用 `python3 gui.py --allow-experimental` 启动），构建时还会在 stderr 打印实验性警告（`patches/device/n61/experimental.py`）。
 
 ## 代码结构
 
 - `ports/n61.py` 的 `patch_groups` 依次为 `shared`、`device/t7000`、`device/t7000/<系统>`、`device/n61`。16 另加 `device/n61/ios16`。
 - `device/t7000` 是 A8 通用组，N56 与 N61 共用。`device/n61` 只放 N61 自己的东西：机型文件、DT 基底、构建输入。
 - 机型数值集中在 `patches/device/t7000/models/n61.py`，包括 Wi-Fi 前缀与摘要、触摸合并值、CommCenter 产品表、热管理、运动偏移、原机内核摘要，以及 16 的 telephony 与 motion 就绪标志。补丁里没有机型分支，缺哪一项会直接报错。
-- 原机材料取自本机 12.5.8 的 IPSW，包括 DT、内核和固件。其余施主见各系统一节。同名补丁 id 以后加载的组为准。
+- 原机材料取自本机 12.5.8 的 IPSW，包括 DT、内核和固件。其余施主见各系统一节。同名补丁 id 只保留一个：`core/patch.py` 的 `discover()` 按（层，文件名）排序，取最后一个；文件名相同时以后加载的组为准。要在 `device/n61` 覆盖通用组的补丁，用与被覆盖补丁相同的文件名。
 
 ## 所需 IPSW
 

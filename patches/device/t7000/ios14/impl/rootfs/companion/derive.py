@@ -74,21 +74,27 @@ def check_layout(path):
     data = path.read_bytes()
     layout = segments(data)
     linkedit = next(s for s in layout if s["name"] == "__LINKEDIT")
-    assert linkedit["file"] == max(s["file"] for s in layout)
+    if not (linkedit["file"] == max(s["file"] for s in layout)):
+        raise AssertionError('linkedit["file"] == max(s["file"] for s in layout)')
     for segment in layout:
         protection = struct.unpack_from("<I", data, segment["command"] + 60)[0]
-        assert segment["filesize"] <= segment["size"]
+        if not (segment["filesize"] <= segment["size"]):
+            raise AssertionError('segment["filesize"] <= segment["size"]')
         if protection & 4:
-            assert segment["filesize"] == segment["size"]
-        assert segment["file"] + segment["filesize"] <= len(data)
+            if not (segment["filesize"] == segment["size"]):
+                raise AssertionError('segment["filesize"] == segment["size"]')
+        if not (segment["file"] + segment["filesize"] <= len(data)):
+            raise AssertionError('segment["file"] + segment["filesize"] <= len(data)')
     dyld = next(pos for kind, pos, _ in commands(data) if kind == 0x80000022)
     end = linkedit["file"]
     for field in range(8, 48, 8):
         start, size = struct.unpack_from("<II", data, dyld + field)
         if size:
-            assert start >= end
+            if not (start >= end):
+                raise AssertionError('start >= end')
             end = start + size
-    assert end <= linkedit["file"] + linkedit["filesize"]
+    if not (end <= linkedit["file"] + linkedit["filesize"]):
+        raise AssertionError('end <= linkedit["file"] + linkedit["filesize"]')
 
 
 def sign(path):
@@ -127,7 +133,8 @@ def _fix_foreign_pages(data, cache, library):
         delta = (page - (address & ~0xfff)) >> 12
         word = (word & 0x9f00001f) | ((delta & 3) << 29) | (((delta >> 2) & 0x7ffff) << 5)
         struct.pack_into("<I", data, position, word)
-        assert adrp_page(word, address) == page
+        if not (adrp_page(word, address) == page):
+            raise AssertionError('adrp_page(word, address) == page')
     # 候选页不唯一的，要求经它读的选择子已被 resolve_pending 改成 PC 相对（不再用这个寄存器），记入报告。
     return data, [hex(a) for a, _ in fixes], [(hex(a), hex(p), [hex(c) for c in cs]) for a, p, cs in skipped]
 

@@ -106,10 +106,16 @@ def mounted_points(rd, slice_no):
     return [line.split(" on ", 1)[1].split(" (", 1)[0] for line in text.splitlines() if line.startswith(prefix)]
 
 
-def wipe_slice(ctx, rd, slice_no, encrypted=False):
+def wipe_slice(ctx, rd, slice_no, encrypted=False, on_deleted=None):
     """清空分区：删卷后按原卷号、原名、原加密状态重建空卷，原 role 非 0 时写回。
     不用 rm -rf：删几 GB 小文件要很久，卷上的快照（如 com.apple.os.update-…）还会占着空间不放。
-    encrypted 参数保留兼容，实际以设备上卷的加密状态为准。返回剩余项数（恒为 0）。"""
+    encrypted 参数保留兼容，实际以设备上卷的加密状态为准。返回剩余项数（恒为 0）。
+    删卷没有回滚：重建要用的 SEP 先起好；on_deleted() 在删卷成功后立即调用（调用方据此马上记账，
+    重建失败时记录也不会再说它还是原内容）。
+
+    记账（on_deleted）出错不能挡住重建：卷已经删了，跳过重建设备上就少一个卷（s1/s2 原机分区尤其要紧）。
+    所以记账异常先记下，照常重建，重建完成后再抛出记账的异常，让调用方知道记录没写上；
+    重建本身失败时抛重建的异常，记账异常只打警告。"""
     import struct
     from .apfs import NAME_OFF, ROLE_OFF
     apfs = Apfs(ctx)
@@ -121,13 +127,30 @@ def wipe_slice(ctx, rd, slice_no, encrypted=False):
     name = sb[NAME_OFF:NAME_OFF + 256].split(b"\0")[0].decode()
     role = struct.unpack_from("<H", sb, ROLE_OFF)[0]
     encrypted = apfs.enc_state(sb) == "encrypted"
-    delete_slice(ctx, rd, slice_no)
     if encrypted:
-        rd.require_sep()
-    Apfs(ctx).append_volume(name, encrypted=encrypted, index=slice_no)
-    if role:
-        Apfs(ctx).set_roles({slice_no: role}, write=True, allow_duplicates=True)   # 写回原状，不另查重
+        rd.require_sep()          # 删卷之前：SEP 起不来就什么都不动
+    delete_slice(ctx, rd, slice_no)
+    bookkeeping_error = None
+    if on_deleted:
+        try:
+            on_deleted()
+        except BaseException as exc:      # 含 Ctrl-C：卷已删，先把它建回来再响应
+            bookkeeping_error = exc
+            log.warn(f"s{slice_no} 已删除，但记账失败（{exc!r}）：先重建空卷，之后再报错")
+    try:
+        Apfs(ctx).append_volume(name, encrypted=encrypted, index=slice_no)
+        if role:
+            Apfs(ctx).set_roles({slice_no: role}, write=True, allow_duplicates=True)   # 写回原状，不另查重
+    except BaseException:
+        log.warn(f"s{slice_no}（{name}）已删除，但重建空卷没有完成：设备上可能缺这个卷"
+                 f"（encrypted={encrypted}，role={role}），需要按这些参数重建")
+        if bookkeeping_error is not None:
+            log.warn(f"另外，删卷后的记账也失败了（{bookkeeping_error!r}）：系统记录可能仍说 s{slice_no} 是原内容，"
+                     f"处理完设备后先跑 slots identify 核对")
+        raise
     log.log(f"s{slice_no} 已删卷重建为空卷 {name}")
+    if bookkeeping_error is not None:
+        raise bookkeeping_error
     return 0
 
 

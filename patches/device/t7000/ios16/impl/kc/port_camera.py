@@ -19,7 +19,7 @@ import json
 from pathlib import Path
 
 from .transplant.align import auto_overrides
-from .transplant.apply import transplant_kext
+from .transplant.apply import LEGACY_WEAK, transplant_kext
 from .transplant.core import KC
 
 BUNDLE = "com.apple.driver.AppleH6CameraInterface"
@@ -53,6 +53,6 @@ def build(input_path, output_dir):
         raise ValueError(f"auto_overrides 结果变了: { {hex(a): hex(b) for a, b in auto.items()} }")
     if left:
         raise ValueError(f"还有没解出的外部地址: {[(hex(a), m, o) for a, m, o in left]}")
-    report = transplant_kext(input_path, DONOR, BUNDLE, out, overrides={**auto, **OVERRIDES}, cache_dir=cache)
+    report = transplant_kext(input_path, DONOR, BUNDLE, out, overrides={**auto, **OVERRIDES}, cache_dir=cache, verified_weak=LEGACY_WEAK)
     (output_dir / "port_camera.json").write_text(json.dumps(report, indent=1, default=hex))
     return dict(report, output_kernel=str(out))

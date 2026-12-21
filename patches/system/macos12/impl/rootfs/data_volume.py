@@ -53,10 +53,17 @@ def build_firmlinks(ctx):
 def build(ctx):
     """返回 (覆盖到系统卷的目录, [cdhash])；加载器 4K 页重签。TrustCache 和安装各调一次，结果复用。"""
     from patches.lib.systembag import build_helper
+    import hashlib
     root = Path(ctx.wk("macos-data/layer"))
     report = root.parent / "layer.json"
-    if report.exists() and root.exists():
-        cdhashes = json.loads(report.read_text())["cdhashes"]
+    # 加载器源码 / 权限 / 构建参数变了要重编（之前只看 layer.json 在不在，改了 create_systembag.c 也沿用旧二进制）
+    sources = [Path(REPO) / "tools/systembag/create_systembag.c",
+               Path(REPO) / "tools/systembag/create_systembag.entitlements",
+               Path(REPO) / "patches/lib/systembag.py", Path(__file__)]
+    digest = hashlib.sha256(b"".join(p.read_bytes() for p in sources)).hexdigest()
+    cached = json.loads(report.read_text()) if report.exists() else {}
+    if root.exists() and cached.get("src") == digest:
+        cdhashes = cached["cdhashes"]
     else:
         if root.exists():
             shutil.rmtree(root)
@@ -67,7 +74,7 @@ def build(ctx):
         entitlements = (Path(REPO) / "tools/systembag/create_systembag.entitlements").read_bytes()
         cdhashes = [ios_binary.sign(loader, entitlements, identifier="com.refract.systembag")]
         loader.with_name(loader.name + ".entitlements").unlink()
-        report.write_text(json.dumps({"cdhashes": cdhashes}) + "\n")
+        report.write_text(json.dumps({"src": digest, "cdhashes": cdhashes}) + "\n")
     wrapper = root / BOOT_UTIL                    # 脚本不进 TrustCache，每次按当前内容重写
     wrapper.parent.mkdir(parents=True, exist_ok=True)
     wrapper.write_text(WRAPPER)

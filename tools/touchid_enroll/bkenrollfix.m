@@ -3,27 +3,56 @@
 // 当 key==@"credset" 时：从 enrollVC.delegate 的 ctp 取登录明文 → spawn bktok 生成
 //   AuthToken(16B) → 改成 setProperty:token forKey:@"authtoken"，跳过 credset。
 // A8X 的 SEP 拒 CredentialSet(0x101)，只认 AuthToken(type1)。bktok 在 GUI 会话里跑，继承 asid。
-#import <Foundation/Foundation.h>
+//
+// 另外：安装时没开 kbtoken（双系统默认不开，见 touchid_enroll.py）时，设备包没有口令，SEP 不发解锁令牌，
+// 指纹能录入但锁屏/登录窗口只会提示输入密码。面板本身看不出这一点，所以第一次打开面板时弹一个说明
+// （可勾"不再提示"）：交换面板主类的 -didSelect。
+#import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static NSString *const kBktokPath = @"/usr/libexec/refract-bktok";
+static const char *const kKbtokenAllow = "/usr/libexec/refract-kbtoken.allow";   // 与 kbtoken.c 的 ALLOW_FILE 一致
+static NSString *const kNoticeDomain = @"com.refract.touchid";
+static NSString *const kNoticeSuppressed = @"UnlockUnavailableNoticeSuppressed";
 
-static void bkfix_log(NSString *s) {
+// 日志：/private/var/tmp 是全局可写的粘滞目录，别人可以预先放一个同名符号链接/文件。
+// 所以用 O_NOFOLLOW 打开（不带 O_TRUNC），确认是属于当前用户、无硬链接的普通文件后才截断/写入；
+// 不对就只打 stderr（审计 D12）。
+static const char *const kLogPath = "/private/var/tmp/bkenrollfix.log";
+
+static void bkfix_write(NSString *s, BOOL truncate) {
     NSString *line = [NSString stringWithFormat:@"[bkenrollfix] %@\n", s];
-    [[line dataUsingEncoding:NSUTF8StringEncoding]
-        writeToFile:@"/private/var/tmp/bkenrollfix.log" options:0 error:nil];
-    fputs(line.UTF8String, stderr);
+    const char *bytes = line.UTF8String;
+    fputs(bytes, stderr);
+    int fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_nlink != 1) {
+        close(fd);
+        return;
+    }
+    if (truncate && ftruncate(fd, 0) != 0) {
+        close(fd);
+        return;
+    }
+    size_t n = strlen(bytes);
+    while (n) {
+        ssize_t w = write(fd, bytes, n);
+        if (w <= 0) break;
+        bytes += w;
+        n -= (size_t)w;
+    }
+    close(fd);
 }
-static void bkfix_append(NSString *s) {
-    NSString *line = [NSString stringWithFormat:@"[bkenrollfix] %@\n", s];
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:@"/private/var/tmp/bkenrollfix.log"];
-    if (!fh) { bkfix_log(s); return; }
-    [fh seekToEndOfFile];
-    [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-    [fh closeFile];
-    fputs(line.UTF8String, stderr);
-}
+static void bkfix_log(NSString *s) { bkfix_write(s, YES); }
+static void bkfix_append(NSString *s) { bkfix_write(s, NO); }
 
 // 用登录明文 spawn bktok 生成 AuthToken，返回 16 字节 NSData（失败返回 nil）
 static NSData *mint_token(NSString *plaintext) {
@@ -33,6 +62,9 @@ static NSData *mint_token(NSString *plaintext) {
         NSPipe *inp = [NSPipe pipe], *outp = [NSPipe pipe];
         t.standardInput = inp; t.standardOutput = outp;
         t.standardError = [NSPipe pipe];
+        // bktok 没读 stdin 就退出（如启动时被杀）时，写管道会收到 SIGPIPE，默认处置会直接杀掉系统偏好设置；
+        // 关掉 SIGPIPE，让写失败变成 NSFileHandle 异常，由下面的 @catch 接住
+        fcntl(inp.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1);
         [t launch];
         NSData *pw = [plaintext dataUsingEncoding:NSUTF8StringEncoding];
         [inp.fileHandleForWriting writeData:pw];
@@ -75,8 +107,8 @@ static NSString *fetch_plaintext(id enrollVC) {
     for (int i = 0; i < 4; i++) {
         NSString *p = ctp_of(cands[i]);
         if (p) {
-            bkfix_append([NSString stringWithFormat:@"从 %@ 取到 ctp 明文(%lu 字符)",
-                          NSStringFromClass([cands[i] class]), (unsigned long)[p length]]);
+            bkfix_append([NSString stringWithFormat:@"从 %@ 取到 ctp 明文",
+                          NSStringFromClass([cands[i] class])]);
             return p;
         }
     }
@@ -108,17 +140,19 @@ static void hook_setProperty(id self, SEL _cmd, id value, id key) {
     ((void(*)(id,SEL,id,id))orig_setProperty)(self, _cmd, value, key);
 }
 
-// 对 enrollVC 的真实类动态交换 setProperty:forKey:（只做一次）
+// 对 enrollVC 的真实类动态交换 setProperty:forKey:（整个进程只交换一次）。
+// 不能对第二个类再换：KVO 子类（NSKVONotifying_*）或子类继承来的方法已经是 hook，再换会让
+// orig_setProperty 指向 hook 自己，调用时无限递归把系统偏好设置弄崩。
 static void swizzle_setProperty_on(Class cls) {
-    static Class done = nil;
-    if (!cls || cls == done) return;
+    if (!cls || orig_setProperty) return;
     SEL sel = NSSelectorFromString(@"setProperty:forKey:");
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) { bkfix_append([NSString stringWithFormat:@"%@ 无 setProperty:forKey:",
                             NSStringFromClass(cls)]); return; }
-    orig_setProperty = method_getImplementation(m);
+    IMP cur = method_getImplementation(m);
+    if (cur == (IMP)hook_setProperty) return;
+    orig_setProperty = cur;
     method_setImplementation(m, (IMP)hook_setProperty);
-    done = cls;
     bkfix_append([NSString stringWithFormat:@"已交换 -[%@ setProperty:forKey:]",
                   NSStringFromClass(cls)]);
 }
@@ -136,9 +170,99 @@ static id hook_getEnrollVC(id self, SEL _cmd, int a, id bundleName) {
     return vc;
 }
 
+// ---- 面板说明：kbtoken 没开时 Touch ID 解锁不可用 ----
+
+static void show_unlock_notice(id pane) {
+    static BOOL shown = NO;                       // 每个进程最多弹一次
+    if (shown || access(kKbtokenAllow, F_OK) == 0) return;
+    if (CFPreferencesGetAppBooleanValue((__bridge CFStringRef)kNoticeSuppressed,
+                                        (__bridge CFStringRef)kNoticeDomain, NULL)) return;
+    id view = msg0(pane, NSSelectorFromString(@"mainView"));
+    NSWindow *win = [view isKindOfClass:[NSView class]] ? [(NSView *)view window] : nil;
+    if (!win) return;
+    shown = YES;
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = @"Touch ID 解锁未开启";
+    alert.informativeText =
+        @"安装时没有开启设备钥匙包口令（refract-kbtoken）：保留原生 iPadOS 的双系统默认不开，"
+        @"以免改动共用的 BAG1 让 iPadOS 的数据解不开（refract issue #34）。\n\n"
+        @"指纹可以录入，但锁屏和登录窗口会提示输入密码，其他用到 Touch ID 的地方也可能要求输入密码；"
+        @"密码始终可用。确认风险后可以用 REFRACT_KBTOKEN_DUALBOOT=1 重新安装来开启。\n\n"
+        @"Touch ID unlock is off on this dual-boot install to protect iPadOS data. "
+        @"Fingerprints can be enrolled, but unlocking asks for your password.";
+    alert.showsSuppressionButton = YES;
+    alert.suppressionButton.title = @"不再提示";
+    [alert addButtonWithTitle:@"好"];
+    __weak NSAlert *weakAlert = alert;
+    [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+        (void)r;
+        if (weakAlert.suppressionButton.state == NSControlStateValueOn) {
+            CFPreferencesSetAppValue((__bridge CFStringRef)kNoticeSuppressed, kCFBooleanTrue,
+                                     (__bridge CFStringRef)kNoticeDomain);
+            CFPreferencesAppSynchronize((__bridge CFStringRef)kNoticeDomain);
+        }
+    }];
+    bkfix_append(@"已提示：Touch ID 解锁未开启");
+}
+
+static IMP orig_didSelect = NULL;
+
+static void hook_didSelect(id self, SEL _cmd) {
+    if (orig_didSelect) ((void(*)(id,SEL))orig_didSelect)(self, _cmd);
+    @try {
+        show_unlock_notice(self);
+    } @catch (NSException *e) {
+        bkfix_append([NSString stringWithFormat:@"面板说明异常 %@", e.reason]);
+    }
+}
+
+// 在 TouchID 面板的镜像里找 NSPreferencePane 子类（面板主类）
+static Class find_pane_class(void) {
+    static const char suffix[] = "/TouchID.prefPane/Contents/MacOS/TouchID";
+    Class base = objc_getClass("NSPreferencePane");
+    if (!base) return nil;
+    for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++) {
+        const char *name = _dyld_get_image_name(i);
+        size_t len = name ? strlen(name) : 0;
+        if (len < sizeof suffix - 1 || strcmp(name + len - (sizeof suffix - 1), suffix) != 0) continue;
+        unsigned int count = 0;
+        const char **names = objc_copyClassNamesForImage(name, &count);
+        Class found = nil;
+        for (unsigned int k = 0; names && k < count && !found; k++) {
+            Class c = objc_getClass(names[k]);
+            for (Class s = c ? class_getSuperclass(c) : nil; s; s = class_getSuperclass(s))
+                if (s == base) { found = c; break; }
+        }
+        free(names);
+        if (found) return found;
+    }
+    return nil;
+}
+
+// 面板主类没覆盖 didSelect 时只给它自己加一个，不改 NSPreferencePane 基类（影响别的面板）
+static void hook_pane_didSelect(void) {
+    Class cls = find_pane_class();
+    if (!cls) { bkfix_append(@"找不到 TouchID 面板主类，不加说明"); return; }
+    SEL sel = NSSelectorFromString(@"didSelect");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP cur = method_getImplementation(m);
+    if (cur == (IMP)hook_didSelect) return;
+    orig_didSelect = cur;
+    if (!class_addMethod(cls, sel, (IMP)hook_didSelect, method_getTypeEncoding(m)))
+        method_setImplementation(m, (IMP)hook_didSelect);
+    bkfix_append([NSString stringWithFormat:@"已交换 -[%@ didSelect]", NSStringFromClass(cls)]);
+}
+
 __attribute__((constructor))
 static void bkenrollfix_init(void) {
     bkfix_log(@"已加载");
+    @try {
+        hook_pane_didSelect();
+    } @catch (NSException *e) {
+        bkfix_append([NSString stringWithFormat:@"交换 didSelect 异常 %@", e.reason]);
+    }
     Class f = objc_getClass("BiometricKitUI");
     if (!f) { bkfix_append(@"找不到 BiometricKitUI 类"); return; }
     SEL sel = NSSelectorFromString(@"getEnrollUIViewController:bundleName:");

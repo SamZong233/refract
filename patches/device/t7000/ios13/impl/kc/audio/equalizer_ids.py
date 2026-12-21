@@ -17,12 +17,14 @@ def patches(source):
     result = []
     for address, role in SITES.items():
         instruction = disassemble(source, address, 4)[0]
-        assert instruction.operands[1].imm == 437
+        if not (instruction.operands[1].imm == 437):
+            raise AssertionError('instruction.operands[1].imm == 437')
         word = struct.unpack('<I', source.read(address, 4))[0]
         if instruction.mnemonic in ('mov', 'movz'):
             changed = (word & ~(0xffff << 5)) | (439 << 5)
         else:
-            assert instruction.mnemonic == 'cmp'
+            if not (instruction.mnemonic == 'cmp'):
+                raise AssertionError("instruction.mnemonic == 'cmp'")
             changed = (word & ~(0xfff << 10)) | (439 << 10)
         result.append(dict(address=address, old_word=word, new_word=changed,
                            kind='EQ 437 -> 439: ' + role))

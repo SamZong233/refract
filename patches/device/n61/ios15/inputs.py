@@ -2,7 +2,10 @@
 
 输出落在 ipsw/cache/derived/ios15-19H422/，原生部分在 n61/ 下（与 16 共用）。
 """
+from patches.device.n61 import experimental
 from patches.device.t7000.impl.inputs import generate as generate_inputs, outputs_for
+
+experimental.warn("ios15")
 
 OUTPUTS = outputs_for("n61")
 

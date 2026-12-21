@@ -9,7 +9,10 @@
 #import <objc/message.h>
 #include <unistd.h>
 
-#define DIR @"/private/var/db/refract-ios-identity"
+// root 专用目录（root 700、文件 root 600）：用户域的 refract-ios-activate 只能把身份放进投递目录
+// /private/var/db/refract-ios-identity（归 501），系统域任务 com.refract.ios.apsd-identity 立刻把它搬到这里
+// （见 ios_activation.py 的 MOVE_SCRIPT）。apsd 以 root 读这里。
+#define DIR @"/private/var/db/refract-ios-identity-root"
 
 static SecIdentityRef g_identity;
 

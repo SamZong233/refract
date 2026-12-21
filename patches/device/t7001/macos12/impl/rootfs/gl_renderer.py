@@ -64,27 +64,59 @@ def block(at):
     return w + list(struct.unpack(f"<{len(data) // 4}I", data))
 
 
+def _branch_target(pc, word):
+    off = word & 0x3FFFFFF
+    if off & (1 << 25):
+        off -= 1 << 26
+    return pc + 4 * off
+
+
+def _write(cache, at, words, allow):
+    """把 words 写到 at 起；每个位置原来的字必须满足 allow(i, 原字)。返回改动的 (文件, 偏移)。"""
+    changed = []
+    for i, x in enumerate(words):
+        bf, bo = cache.loc(at + 4 * i)
+        cur = struct.unpack_from("<I", bf, bo)[0]
+        if cur == x:
+            continue
+        if not allow(i, cur):
+            raise ValueError(f"{at + 4 * i:#x} 不是空闲区，也不是本跳板")
+        struct.pack_into("<I", bf, bo, x)
+        changed.append((cache.paths[cache.f.index(bf)], bo))
+    return changed
+
+
+def _old_length(cache, at):
+    """已写入的跳板有多少字：以 NAME 结尾（按 4 字节补零）。找不到说明 at 处不是本跳板。"""
+    data = cache.read(at, 4 * 32)
+    end = bytes(data).find(NAME) if data is not None else -1
+    if end < 0 or (struct.unpack_from("<I", data, 0)[0] & 0xFF00001F) != 0xB4000000:   # 开头是 cbz x0
+        raise ValueError(f"{at:#x} 处不是 gl_renderer 的跳板（找不到 {NAME!r}）")
+    return (end + len(NAME) + 3) // 4
+
+
 def apply(paths):
     cache = L.Cache(paths, write=True)
     f, off = cache.loc(SITE)
     word = struct.unpack_from("<I", f, off)[0]
     if word != SITE_WORD:
-        if (word >> 26) == 5:
-            return []                                  # 已打过
-        raise ValueError(f"{SITE:#x} 原指令不符（缓存版本不对）")
-    zone = min((z for z in L.free_zones(cache) if abs(z[0] - SITE) < 100 << 20 and z[1] - z[0] >= 0x30 + 4 * 20),
-               key=lambda z: abs(z[0] - SITE))
-    at = zone[0] + 0x20
-    words = block(at)
-    changed = []
-    for i, x in enumerate(words):
-        bf, bo = cache.loc(at + 4 * i)
-        if struct.unpack_from("<I", bf, bo)[0] != 0:
-            raise ValueError(f"{at + 4 * i:#x} 不是空闲区")
-        struct.pack_into("<I", bf, bo, x)
-        changed.append((cache.paths[cache.f.index(bf)], bo))
-    struct.pack_into("<I", f, off, L.enc_b(SITE, at))
-    changed.append((cache.paths[cache.f.index(f)], off))
+        if (word >> 26) != 5:
+            raise ValueError(f"{SITE:#x} 原指令不符（缓存版本不对）")
+        # 已打过：按现在的 block() 重新生成原处的跳板（缓存层复用时 gen 的修正也要落到盘上）。
+        # 原跳板以外只许覆盖全零字（不碰后来 lse_tramp 放进同一空闲区的东西）。
+        at = _branch_target(SITE, word)
+        words = block(at)
+        old = _old_length(cache, at)
+        changed = _write(cache, at, words, lambda i, cur: i < old or cur == 0)
+        if len(words) < old:                           # 新跳板变短：清掉旧的尾巴
+            changed += _write(cache, at + 4 * len(words), [0] * (old - len(words)), lambda i, cur: True)
+    else:
+        zone = min((z for z in L.free_zones(cache) if abs(z[0] - SITE) < 100 << 20 and z[1] - z[0] >= 0x30 + 4 * 20),
+                   key=lambda z: abs(z[0] - SITE))
+        at = zone[0] + 0x20
+        changed = _write(cache, at, block(at), lambda i, cur: cur == 0)
+        struct.pack_into("<I", f, off, L.enc_b(SITE, at))
+        changed.append((cache.paths[cache.f.index(f)], off))
     for m in cache.f:
         m.flush()
     return changed

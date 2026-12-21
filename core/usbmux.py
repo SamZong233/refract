@@ -25,6 +25,11 @@ class LegacyUsbMuxd:
         daemon = os.path.join(REPO, "tools/vendor/linux/x86_64/usbmuxd-legacykit")
         if not os.path.isfile(daemon):
             log.die(f"缺少 LegacyKit usbmuxd: {daemon}")
+        from . import vendor
+        try:
+            vendor.verify(daemon)        # 以 root 运行：先核对仓库清单里的 SHA-256
+        except vendor.VendorError as exc:
+            log.die(str(exc))
         if not shutil.which("systemctl"):
             log.die("Linux 上使用 LegacyKit usbmuxd 需要 systemd/systemctl")
 

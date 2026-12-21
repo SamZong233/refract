@@ -258,6 +258,25 @@ def load(name):
     return t
 
 
+class ExperimentalTarget(Exception):
+    pass
+
+
+def experimental_gate(t, allow=False, readonly=False):
+    """ports 里标了 "experimental": True 的目标（从未完整构建、也没在设备上验证过）要显式放行。
+
+    不是实验性目标返回 None；allow（命令行 --allow-experimental）或 readonly（只列补丁、演练，不碰设备也不产出）
+    时返回一句警告给调用方打印；否则抛 ExperimentalTarget。只看清单里的标记，不认具体设备或系统。"""
+    if not t.get("experimental"):
+        return None
+    what = f"{t['name']} 是实验性目标：从未完整构建、也没在设备上验证过，补丁偏移、donor 资源和设备树都可能不对"
+    if allow:
+        return f"{what}；已用 --allow-experimental 放行，刷入前请确认有可恢复的原机系统"
+    if readonly:
+        return f"{what}；本次不碰设备、不产出，照常执行"
+    raise ExperimentalTarget(f"{what}。确认要试，加 --allow-experimental")
+
+
 def native(device_name=None):
     device_name = device_name or current()
     dev = device(device_name)
@@ -265,3 +284,98 @@ def native(device_name=None):
     t["name"] = f"{device_name}-native"
     t["version"] = "native"
     return t
+
+
+# boot-args 的长度上限（字节，不含结尾 NUL）。仓库里没有现成的值；取 xnu arm64 较早版本的
+# BOOT_LINE_LENGTH 256（含 NUL）作保守上限：较新的内核放宽过这个值，但 iBEC 里 iBoot64Patcher 能写下的空间
+# 与 iBoot 自己的缓冲都不一定跟着放宽。超长的后果是放不进或被截断、末尾参数丢失，所以在构建前就拦下。
+BOOTARGS_MAX = 255
+# 合并后的自定义值要给流程后面自动加的参数留位置：rd=<设备><分区>（bind_volumes）与 refract_safe=1（--safe-mode）
+BOOTARGS_RESERVE = len("rd=disk0s1s100 ") + len(" refract_safe=1")
+
+
+class BootArgsError(ValueError):
+    pass
+
+
+def split_bootargs(text):
+    """按空白切 boot-args，引号里的空白不切；每项保留原文（引号照写）。引号没闭合时报错。"""
+    tokens, current, quote, started = [], [], None, False
+    for ch in text:
+        if quote:
+            current.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            current.append(ch)
+            quote, started = ch, True
+        elif ch.isspace():
+            if started:
+                tokens.append("".join(current))
+                current, started = [], False
+        else:
+            current.append(ch)
+            started = True
+    if quote:
+        raise BootArgsError(f"boot-args 的引号没有闭合：{text}")
+    if started:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _unquote(text):
+    return "".join(ch for ch in text if ch not in "\"'")
+
+
+def bootarg_key_value(token):
+    """一项 boot-args 拆成 (键, 值)。裸标志（-v、serial 这类不带 =）的值为 None，
+    比较时与 "1" 等价（xnu 把不带值的参数当作 1）。键和值都去掉引号再比。"""
+    key, eq, value = token.partition("=")
+    return _unquote(key), (_unquote(value) if eq else None)
+
+
+def _same_value(a, b):
+    return (a if a is not None else "1") == (b if b is not None else "1")
+
+
+def check_bootargs_length(text, reserve=0, what="boot-args"):
+    """超过 BOOTARGS_MAX（再扣掉 reserve）就报错，写明当前长度和上限。"""
+    size = len(text.encode())
+    limit = BOOTARGS_MAX - reserve
+    if size > limit:
+        extra = f"（另需给自动追加的 rd=…/refract_safe=1 留 {reserve} 字节）" if reserve else ""
+        raise BootArgsError(f"{what} 共 {size} 字节，超过上限 {limit} 字节{extra}：设备上会被截断、末尾参数丢失。"
+                            f"请删掉不需要的项再试：{text}")
+
+
+def merge_bootargs(custom, required=()):
+    """系统记录里的自定义 boot-args 与清单的 bootargs_required 合并（自定义值整体替换默认值时，必需项不能悄悄丢掉）。
+
+    规则：
+    - 切分时引号内的空白不切（split_bootargs），每项原样保留；
+    - 同一个键出现多次：只留最后一次（后写的生效），前面的删掉并在 dropped 里报告——
+      内核对重复键取哪个并无保证，合并后不留重复，设备上看到的就是最后那个值；
+    - required 是 "键=值" 或裸标志；按键比较：自定义里没有的补到末尾；同键同值（裸标志与 =1 视为相同、
+      引号不计）不算覆盖；同键不同值时保留用户的值，记进 overridden；
+    - 合并结果超过长度上限（扣掉流程自动追加的预留）时抛 BootArgsError。
+
+    返回 (合并后的串, 补上的项, 被用户值覆盖的必需项 [(必需项, 用户项)], 被去掉的重复项)。"""
+    tokens = split_bootargs(custom)
+    last = {}
+    for index, token in enumerate(tokens):
+        last[bootarg_key_value(token)[0]] = index
+    dropped = [token for index, token in enumerate(tokens) if last[bootarg_key_value(token)[0]] != index]
+    tokens = [token for index, token in enumerate(tokens) if last[bootarg_key_value(token)[0]] == index]
+    present = {bootarg_key_value(token)[0]: token for token in tokens}
+    added, overridden = [], []
+    for item in required:
+        key, value = bootarg_key_value(item)
+        if key not in present:
+            tokens.append(item)
+            present[key] = item
+            added.append(item)
+        elif not _same_value(bootarg_key_value(present[key])[1], value):
+            overridden.append((item, present[key]))
+    merged = " ".join(tokens)
+    check_bootargs_length(merged, reserve=BOOTARGS_RESERVE, what="合并必需项后的自定义 boot-args")
+    return merged, added, overridden, dropped

@@ -2,9 +2,12 @@
 //   1. 经 XPC 问 refract-ios-mad 激活状态；未激活就走 Tunnel1：会话信息 → drmHandshake → 激活信息 → deviceActivation → handleActivationInfo。
 //      mad 对 ActivationRandomness 做校验，且空闲几秒就退出，所以整个流程必须在这一个进程里一气呵成；
 //   2. 激活身份（Apple iPhone Device CA 签发的设备证书 + 私钥，钥匙串组 lockdown-identities）只在用户域里取得到，
-//      导出成 DER 放到 apsd（root）能读的目录，apsd 的钩子 refract-apsid.dylib 启动时读它。
+//      导出成 DER 放进投递目录（归 501、700）。系统域任务 com.refract.ios.apsd-identity 监视这个目录，
+//      立刻把文件搬进 root 专用目录（root 700 / 文件 600）并重启 apsd；apsd 的钩子 refract-apsid.dylib 从那里读。
+//      私钥只在投递目录里停留这一瞬间；同一身份导出过一次后（.exported 记着摘要）不再重复导出。
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <sys/stat.h>
 
 #define IDENTITY_DIR @"/private/var/db/refract-ios-identity"
@@ -80,25 +83,39 @@ static NSData *keychain_item(id cls, id ret) {
     return (__bridge_transfer NSData *)r;
 }
 
-static void put(NSString *name, NSData *data, BOOL *changed) {
+static BOOL put(NSString *name, NSData *data) {
     NSString *path = [IDENTITY_DIR stringByAppendingPathComponent:name];
-    if ([[NSData dataWithContentsOfFile:path] isEqualToData:data]) return;
-    [data writeToFile:path options:NSDataWritingAtomic error:NULL];
-    chmod(path.fileSystemRepresentation, 0600);
-    *changed = YES;
+    // umask 077（main 里设）：原子写的临时文件一创建就是 0600
+    return [data writeToFile:path options:NSDataWritingAtomic error:NULL];
+}
+
+static NSString *digest(NSData *key, NSData *cert) {
+    NSMutableData *all = [NSMutableData dataWithData:key];
+    [all appendData:cert];
+    unsigned char md[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(all.bytes, (CC_LONG)all.length, md);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", md[i]];
+    return hex;
 }
 
 static int export_identity(void) {
     NSData *key = keychain_item((__bridge id)kSecClassKey, (__bridge id)kSecReturnData);
     NSData *cert = keychain_item((__bridge id)kSecClassCertificate, (__bridge id)kSecReturnRef);
     if (!key || !cert) { fprintf(stderr, "钥匙串里没有 com.apple.lockdown.identity.activation 身份\n"); return 1; }
-    BOOL changed = NO;
-    put(@"key.der", key, &changed); put(@"cert.der", cert, &changed);
-    fprintf(stderr, "身份已导出%s\n", changed ? "（有更新）" : "（无变化）");
+    NSString *stamp = [IDENTITY_DIR stringByAppendingPathComponent:@".exported"];
+    NSString *sum = digest(key, cert);
+    NSString *last = [NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:NULL];
+    if ([last isEqualToString:sum]) { fprintf(stderr, "身份已导出过（无变化）\n"); return 0; }
+    // 先证书后私钥：root 侧任务按文件搬运，两份都到了才算完整
+    if (!put(@"cert.der", cert) || !put(@"key.der", key)) { fprintf(stderr, "身份写入投递目录失败\n"); return 1; }
+    [sum writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    fprintf(stderr, "身份已导出（有更新）\n");
     return 0;
 }
 
 int main(void) { @autoreleasepool {
+    umask(077);
     NSXPCConnection *c = [[NSXPCConnection alloc] initWithMachServiceName:@"com.refract.ios.activationd" options:0];
     c.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(MobileActivationProtocol)];
     [c resume];

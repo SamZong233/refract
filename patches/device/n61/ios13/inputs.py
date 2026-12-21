@@ -2,7 +2,10 @@
 
 输出布局同 N56 的 13（tools/extract_ipsw），原生部分在 extracted/n61ap_ios12、wifi/n61。
 """
+from patches.device.n61 import experimental
 from tools import extract_ipsw
+
+experimental.warn("ios13")
 
 OUTPUTS = extract_ipsw.native_outputs("n61") + extract_ipsw.SHARED_OUTPUTS
 
