@@ -27,7 +27,8 @@
  *
  * 计算编码器的 dispatchThreads:threadsPerThreadgroup:（非均匀线程组，Apple4 起才有）在 A8X 上同样抛 APINotSupported；
  * OpenGL 用它转换客户端顶点数组。改用 dispatchThreadgroups:threadsPerThreadgroup:，每一维的线程组大小取
- * "网格大小不超过原线程组大小的最大因数"，线程组正好铺满网格、不多不少（核函数不做越界判断也安全），结果与原调用相同。
+ * "网格大小不超过原线程组大小的最大因数"，线程组正好铺满网格、不多不少（核函数不做越界判断也安全）；
+ * 组内线程互相独立的核函数结果与原调用相同（局限见 dispatch_threads）。
  *
  * blit 编码器补 synchronizeResource:/synchronizeTexture:slice:level: 空实现：A8X 驱动照样建出 managed 纹理，
  * CoreImage 渲染完对 managed 纹理调 synchronizeResource:，iOS 驱动没覆盖它，落到 MTLIOAccelBlitCommandEncoder 的
@@ -68,39 +69,49 @@ static id sub_data(id self, SEL cmd, uint64_t length, uint64_t options, uint64_t
         (self, cmd, length, options, alignment, heap, index, offset);
 }
 
-/* baseInstance/baseVertex 为 0 时改走 A8X 支持的方法；原实现按定义它的类记下（子类可能各有一份） */
+/* baseInstance/baseVertex 为 0 时改走 A8X 支持的方法；非 0 交给"定义这个方法的类"自己的原实现。
+ * 每个被换的类占一个槽，槽有自己的替换函数（draw_base_N），直接调本槽记下的原实现：若按 self 的运行时类去找，
+ * 子类、父类都被换且子类原实现调 super 时，super 进来的仍会找到子类那份 → 无限递归。 */
 #define MAX_DRAW_CLASSES 4
-static struct { Class cls; IMP draw, indexed; } draw_orig[MAX_DRAW_CLASSES];
+static struct { IMP draw, indexed; } draw_orig[MAX_DRAW_CLASSES];
 
-static IMP orig_for(id self, int indexed)
-{
-    for (Class k = object_getClass(self); k; k = class_getSuperclass(k))
-        for (unsigned i = 0; i < MAX_DRAW_CLASSES; i++)
-            if (draw_orig[i].cls == k && (indexed ? draw_orig[i].indexed : draw_orig[i].draw))
-                return indexed ? draw_orig[i].indexed : draw_orig[i].draw;
-    return 0;
-}
-
-static void draw_base(id self, SEL cmd, uint64_t type, uint64_t start, uint64_t count, uint64_t instances, uint64_t base)
+static void draw_base(IMP orig, id self, SEL cmd, uint64_t type, uint64_t start, uint64_t count, uint64_t instances, uint64_t base)
 {
     if (base == 0)
         ((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)
             (self, sel_registerName("drawPrimitives:vertexStart:vertexCount:instanceCount:"), type, start, count, instances);
     else
-        ((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))orig_for(self, 0))(self, cmd, type, start, count, instances, base);
+        ((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))orig)(self, cmd, type, start, count, instances, base);
 }
 
-static void draw_indexed_base(id self, SEL cmd, uint64_t type, uint64_t count, uint64_t index_type, id buffer, uint64_t offset,
-                              uint64_t instances, int64_t base_vertex, uint64_t base_instance)
+static void draw_indexed_base(IMP orig, id self, SEL cmd, uint64_t type, uint64_t count, uint64_t index_type, id buffer,
+                              uint64_t offset, uint64_t instances, int64_t base_vertex, uint64_t base_instance)
 {
     if (base_vertex == 0 && base_instance == 0)
         ((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t, uint64_t))objc_msgSend)
             (self, sel_registerName("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"),
              type, count, index_type, buffer, offset, instances);
     else
-        ((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t, uint64_t, int64_t, uint64_t))orig_for(self, 1))
+        ((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t, uint64_t, int64_t, uint64_t))orig)
             (self, cmd, type, count, index_type, buffer, offset, instances, base_vertex, base_instance);
 }
+
+#define DRAW_SLOT(i)                                                                                                     \
+    static void draw_base_##i(id self, SEL cmd, uint64_t type, uint64_t start, uint64_t count, uint64_t instances,       \
+                              uint64_t base)                                                                             \
+    { draw_base(draw_orig[i].draw, self, cmd, type, start, count, instances, base); }                                    \
+    static void draw_indexed_base_##i(id self, SEL cmd, uint64_t type, uint64_t count, uint64_t index_type, id buffer,   \
+                                      uint64_t offset, uint64_t instances, int64_t base_vertex, uint64_t base_instance)  \
+    { draw_indexed_base(draw_orig[i].indexed, self, cmd, type, count, index_type, buffer, offset, instances,            \
+                        base_vertex, base_instance); }
+DRAW_SLOT(0)
+DRAW_SLOT(1)
+DRAW_SLOT(2)
+DRAW_SLOT(3)
+static const IMP DRAW_HOOKS[MAX_DRAW_CLASSES][2] = {
+    {(IMP)draw_base_0, (IMP)draw_indexed_base_0}, {(IMP)draw_base_1, (IMP)draw_indexed_base_1},
+    {(IMP)draw_base_2, (IMP)draw_indexed_base_2}, {(IMP)draw_base_3, (IMP)draw_indexed_base_3},
+};
 
 typedef struct { uint64_t width, height, depth; } mtl_size;
 
@@ -114,6 +125,11 @@ static uint64_t divisor_at_most(uint64_t n, uint64_t limit)
     return 1;
 }
 
+/* 局限：网格某一维是质数（或没有不超过请求大小的较大因数）时，这一维的线程组退化到很小，最坏为 1
+ * （例如 width 509、请求 64 → 509 组 × 1 线程）。结果对"每个线程独立"的核函数仍然正确，但依赖线程组形状的核函数
+ * ——用 threadgroup 内存 / threadgroup_barrier 在组内协作，或按 threads_per_threadgroup 做归约——会算错（且变慢）。
+ * 改成向上取整铺满要求核函数自己做越界判断，核函数是调用方的、这里改不了，所以保留"恰好铺满"。
+ * OpenGL 用它转换客户端顶点数组（逐顶点、线程间不协作）；别的调用方遇到上述核函数可能出错。 */
 static void dispatch_threads(id self, SEL cmd, mtl_size threads, mtl_size group)
 {
     mtl_size g = {divisor_at_most(threads.width, group.width), divisor_at_most(threads.height, group.height),
@@ -142,16 +158,15 @@ static void hook_draws(void)
         Class cls = objc_getClass(CLASSES[i]);
         if (!cls)
             continue;
-        draw_orig[used].cls = cls;
         if (defines(cls, draw)) {                         /* 只换本类自己定义的，继承来的由父类那份处理 */
             Method m = class_getInstanceMethod(cls, draw);
             draw_orig[used].draw = method_getImplementation(m);
-            method_setImplementation(m, (IMP)draw_base);
+            method_setImplementation(m, DRAW_HOOKS[used][0]);
         }
         if (defines(cls, indexed)) {
             Method m = class_getInstanceMethod(cls, indexed);
             draw_orig[used].indexed = method_getImplementation(m);
-            method_setImplementation(m, (IMP)draw_indexed_base);
+            method_setImplementation(m, DRAW_HOOKS[used][1]);
         }
         used++;
     }

@@ -38,9 +38,11 @@ iOS 发请求的是 driverkitd，macOS 由 kernelmanagerd 做，搬 iPadOS 的 d
 iBEC 把 DT display-rotation 设成 360-DISPLAY_ROTATION（logo 同向），触摸插件启动时读这个值换算坐标。
 Wi-Fi 不用换程序：两边 wifiFirmwareLoader 同一份代码，文件由内核驱动给出；固件由收尾从原机系统卷拷。
 """
+import functools
 import hashlib
 import io
 import json
+import os
 import plistlib
 import re
 import shutil
@@ -391,14 +393,66 @@ def _display_preview(mac, root, icons):
 
 
 TRACKPAD_SRC = Path(__file__).with_name("trackpadd.c")
+AGX_SHIM_SRC = Path(__file__).with_name("agx_shim.c")
+GLVM_RELAY_SRC = Path(__file__).with_name("glvm_relay.c")
+GL_WINDOW_SRC = Path(__file__).with_name("gl_window_shim.m")
+# 主机上编、在 A8X 上跑的 Mach-O 统一的目标 CPU：clang 默认 apple-m1，原子操作会出 LSE（ldadd/cas…），
+# A8X（ARMv8.0）上 SIGILL；apple-a8 出 ldxr/stxr 循环。改这里也会让已生成的层按下面的指纹重编。
+DEVICE_CFLAGS = ("-mcpu=apple-a8",)
+# 增量补丁步骤的逻辑版本：步骤代码（产物的拼法）改了就加一，已生成的层按新逻辑重做该步。
+# 层里记的标记是 _step_digest（版本 + 编译选项 + 输入文件）；早先的布尔值 True 一律视为过期。
+STEP_VERSIONS = {"gl": 2, "metal_rt": 2, "gl_window": 2}
+
+
+@functools.lru_cache(maxsize=None)
+def _sdk():
+    """macOS SDK 路径：设了 SDKROOT 就用它（沙盒里 xcrun 可能用不了），否则问 xcrun。"""
+    sdk = os.environ.get("SDKROOT") or subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"], check=True,
+                                                      capture_output=True, text=True).stdout.strip()
+    if not sdk:
+        raise RuntimeError("找不到 macOS SDK（设 SDKROOT 或装 Xcode）")
+    return sdk
+
+
+def _cc(*args):
+    """编一个在设备上跑的 arm64 Mach-O（macOS 12 目标，钉住 SDK 与 A8 CPU）。"""
+    subprocess.run(["clang", "-arch", "arm64", "-isysroot", _sdk(), *DEVICE_CFLAGS, "-mmacosx-version-min=12.0", *args],
+                   check=True)
+
+
+def _digest(*parts):
+    """sha256：parts 为 bytes 或文件 Path（取内容），逐段带长度，避免拼接歧义。"""
+    h = hashlib.sha256()
+    for part in parts:
+        data = part.read_bytes() if isinstance(part, Path) else part
+        h.update(len(data).to_bytes(8, "little") + data)
+    return h.hexdigest()
+
+
+def _flags():
+    return " ".join(DEVICE_CFLAGS).encode()
+
+
+def _trackpadd_digest():
+    return _digest(_flags(), TRACKPAD_SRC)
+
+
+def _step_digest(ctx, step):
+    """增量步骤的标记：逻辑版本 + 编译选项 + 该步的输入。gl_window 还算进改写层（userland）里渲染器主程序的内容，
+    userland 重做后渲染器包跟着重做。"""
+    head = (f"{step}:{STEP_VERSIONS[step]}".encode(), _flags())
+    if step == "gl":
+        return _digest(*head, repr(sorted(MTLCOMPILER_WORDS.items())).encode(), AGX_SHIM_SRC, GLVM_RELAY_SRC)
+    if step == "gl_window":
+        return _digest(*head, GL_WINDOW_SRC, _userland_renderer(ctx))
+    return _digest(*head)
 
 
 def _trackpadd(daemon):
     """编译并签名触摸板守护进程，返回 cdhash。"""
     daemon.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2",
-                    "-framework", "CoreFoundation", "-framework", "IOKit",
-                    str(TRACKPAD_SRC), "-o", str(daemon)], check=True)
+    daemon.unlink(missing_ok=True)
+    _cc("-O2", "-framework", "CoreFoundation", "-framework", "IOKit", str(TRACKPAD_SRC), "-o", str(daemon))
     return ios_binary.sign(daemon, plistlib.dumps(TRACKPAD_ENTITLEMENTS))
 
 
@@ -406,6 +460,32 @@ def _cdhash(path):
     info = subprocess.run(["codesign", "-dvvv", str(path)], capture_output=True, text=True).stderr
     found = re.search(r"CDHash=([0-9a-f]{40})", info)
     return found.group(1) if found else None
+
+
+def _cdhashes(*paths):
+    """重做一步之前取它要替换的文件现有的 cdhash（不存在/没签名的略过）。"""
+    return [h for h in (_cdhash(p) for p in paths if p.exists()) if h]
+
+
+def _swap_hashes(info, old, new):
+    """cdhash 列表里去掉 old、追加 new，去重保序。"""
+    old = set(old)
+    return list(dict.fromkeys([*(h for h in info["cdhashes"] if h not in old), *new]))
+
+
+def _save(work, info):
+    (work / "ipados.json").write_text(json.dumps(info, indent=1) + "\n")
+    return info
+
+
+def _rmtree(path):
+    """严格删除：删不掉就报错（否则随后的 cp -R 会把新的拷进旧目录里，套一层）。"""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+    if path.exists() or path.is_symlink():
+        raise RuntimeError(f"删不掉 {path}")
 
 
 def _h264_sandboxes(root, mac):
@@ -420,9 +500,8 @@ def _h264_bundle_files(root):
     (root / H264_BUNDLE / "Contents/Frameworks").mkdir(parents=True, exist_ok=True)
     for path, macro in H264_SHIMS.values():
         stub = root / path.lstrip("/")
-        subprocess.run(["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2", "-dynamiclib",
-                        f"-D{macro}", "-install_name", path, "-framework", "CoreFoundation",
-                        str(Path(__file__).with_name("vcp_compat.c")), "-o", str(stub)], check=True)
+        _cc("-O2", "-dynamiclib", f"-D{macro}", "-install_name", path, "-framework", "CoreFoundation",
+            str(Path(__file__).with_name("vcp_compat.c")), "-o", str(stub))
         hashes.append(ios_binary.sign(stub))
     (root / H264_BUNDLE / "Contents/Info.plist").write_bytes(plistlib.dumps(H264_INFO))
     return hashes
@@ -470,13 +549,29 @@ def _glvm_relay(root):
     relay = root / GLVM_RELAY.lstrip("/")
     relay.parent.mkdir(parents=True, exist_ok=True)
     relay.unlink(missing_ok=True)
-    subprocess.run(["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2", "-dynamiclib", "-install_name", GLVM_RELAY,
-                    str(Path(__file__).with_name("glvm_relay.c")), "-o", str(relay)], check=True)
+    _cc("-O2", "-dynamiclib", "-install_name", GLVM_RELAY, str(GLVM_RELAY_SRC), "-o", str(relay))
     return ios_binary.sign(relay)
 
 
+def _agx_shim(root):
+    """驱动垫片（agx_shim.c）编进驱动包，返回 cdhash。之后必须重签驱动主程序（_seal_agx）。"""
+    shim = root / AGX_SHIM.lstrip("/")
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    shim.unlink(missing_ok=True)
+    _cc("-O2", "-dynamiclib", "-install_name", AGX_SHIM, "-lobjc", str(AGX_SHIM_SRC), "-o", str(shim))
+    return ios_binary.sign(shim)
+
+
+def _seal_agx(root):
+    """签驱动主程序。驱动包是 iOS 平铺布局，codesign 签包的主程序就是签整个包（Format=bundle）：生成
+    _CodeSignature/CodeResources，封住包里其余文件（含垫片），其哈希进主程序的签名，所以垫片一变主程序的
+    cdhash 也变。全量构建与增量补丁都走这一处，结果一致。"""
+    return ios_binary.sign(root / AGX_DRIVER.lstrip("/"))
+
+
 def _add_gl(ctx, work, info):
-    """早先生成的层补 OpenGL 走 GPU 的部件：iPadOS 的 GL 插件、中继、MTLCompiler 一处、重编驱动垫片（agx_shim.c）并重签驱动包。"""
+    """补/重做 OpenGL 走 GPU 的部件：iPadOS 的 GL 插件、中继、MTLCompiler 一处、重编驱动垫片（agx_shim.c）并重签驱动包。
+    被替换文件的旧 cdhash 从列表里去掉。"""
     from patches.lib.dsc_derive.toolchain import setup
     setup()
     from patches.lib.dsc_derive import derive
@@ -487,6 +582,10 @@ def _add_gl(ctx, work, info):
     tool = derive.extractor(work)
     log.log("ipados 层：补 OpenGL 走 GPU（GL 插件、中继、MTLCompiler、驱动垫片）…")
     library = "/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib"
+    binary = root / PLACE[library].lstrip("/")
+    compiler = root / PLACE["/System/Library/PrivateFrameworks/MTLCompiler.framework/MTLCompiler"].lstrip("/")
+    driver = root / AGX_DRIVER.lstrip("/")
+    old = _cdhashes(binary, root / GLVM_RELAY.lstrip("/"), compiler, root / AGX_SHIM.lstrip("/"), driver)
     with CacheIndex(ipad / IOS_CACHE) as source, CacheIndex(mac / MAC_CACHE) as target:
         own, real = set(LIBRARIES), set(target.images)
         mapping = {dep: PLACE.get(dep) or _mac_path(dep, real, own) for dep in (l["path"] for l in source.images[library].loads)}
@@ -495,45 +594,34 @@ def _add_gl(ctx, work, info):
                 target.images[dep] = target.images[path]
         extracted = derive.extract(ipad / IOS_CACHE, tool, library, work / "extracted")
         derive.build_one(library, extracted, work / "libraries", work, source, target, derive.Resolver(source), nearest_export=True)
-    binary = root / PLACE[library].lstrip("/")
     binary.unlink(missing_ok=True)
     shutil.copy2(work / "libraries" / library.lstrip("/"), binary)
     ios_binary.retarget(binary, {**mapping, library: PLACE[library]})
     binary.chmod(0o755)
     hashes = [ios_binary.sign(binary), _glvm_relay(root)]
-    compiler = root / PLACE["/System/Library/PrivateFrameworks/MTLCompiler.framework/MTLCompiler"].lstrip("/")
     data = compiler.read_bytes()
     compiler.unlink()
     compiler.write_bytes(data)
     _patch_words(compiler, MTLCOMPILER_WORDS)          # 已打过的跳过
     compiler.chmod(0o755)
     hashes.append(ios_binary.sign(compiler))
-    shim = root / AGX_SHIM.lstrip("/")
-    shim.unlink(missing_ok=True)
-    subprocess.run(["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2", "-dynamiclib",
-                    "-install_name", AGX_SHIM, "-lobjc", str(Path(__file__).with_name("agx_shim.c")),
-                    "-o", str(shim)], check=True)
-    hashes.append(ios_binary.sign(shim))
-    hashes.append(ios_binary.sign(shim.parent))        # 驱动包签名封住垫片
-    info = {**info, "cdhashes": [*info["cdhashes"], *hashes], "gl": True}
-    (work / "ipados.json").write_text(json.dumps(info, indent=1) + "\n")
-    return info
+    hashes.append(_agx_shim(root))
+    hashes.append(_seal_agx(root))                     # 驱动包签名封住新垫片
+    return _save(work, {**info, "cdhashes": _swap_hashes(info, old, hashes), "gl": _step_digest(ctx, "gl")})
 
 
 def _metal_headers(ipad, root):
     """拷 iPadOS 的 Metal 头文件与运行库到 TOOLCHAIN_DIR/lib/clang（普通文件，不进信任缓存）。"""
     dst = root / TOOLCHAIN_DIR.lstrip("/") / "lib/clang"
-    shutil.rmtree(dst, ignore_errors=True)
+    _rmtree(dst)
     shutil.copytree(ipad / METAL_CLANG, dst, symlinks=True)
 
 
 def _add_metal_headers(ctx, work, info):
-    """早先生成的层补 Metal 头文件与运行库。"""
+    """补/重做 Metal 头文件与运行库（整个目录替换）。"""
     log.log("ipados 层：补 iPadOS 的 Metal 头文件与运行库…")
     _metal_headers(Path(ctx.mount_rootfs(ctx.t["gpu_source"])), work / "root")
-    info = {**info, "metal_rt": True}
-    (work / "ipados.json").write_text(json.dumps(info, indent=1) + "\n")
-    return info
+    return _save(work, {**info, "metal_rt": _step_digest(ctx, "metal_rt")})
 
 
 class _SamePath(dict):
@@ -542,58 +630,62 @@ class _SamePath(dict):
         return key
 
 
+def _userland_renderer(ctx):
+    """改写层（userland）里的 GL 渲染器主程序：_gl_window 的输入，其内容算进 gl_window 标记。"""
+    return userland.out_dir(ctx) / GL_RENDERER / "Contents/MacOS/AppleMetalOpenGLRenderer"
+
+
 def _gl_window(ctx, root, mac):
     """GL 渲染器包：整包取 macOS 系统盘（Info.plist、Resources 里的 metallib；改写层只有 Mach-O），主程序换成改写层的，
-    追加窗口垫片依赖，编译垫片，重签渲染器包；返回 cdhash。"""
+    追加窗口垫片依赖，编译垫片，重签渲染器包；返回 cdhash。整包先删后拷，重做时不留旧版本的文件。"""
     dst = root / GL_RENDERER
-    shutil.rmtree(dst, ignore_errors=True)
+    _rmtree(dst)                                                  # 删不干净就报错：否则 cp -R 会拷成 dst/<包名>
     dst.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["cp", "-RX", str(mac / GL_RENDERER), str(dst)], check=True)       # -X：不带系统盘的扩展属性（com.apple.rootless 等，copytree / cp -R 复制失败）
     shutil.rmtree(dst / "Contents/_CodeSignature", ignore_errors=True)
     binary = dst / "Contents/MacOS/AppleMetalOpenGLRenderer"
     binary.unlink()
-    shutil.copyfile(userland.out_dir(ctx) / GL_RENDERER / "Contents/MacOS/AppleMetalOpenGLRenderer", binary)
+    shutil.copyfile(_userland_renderer(ctx), binary)
     subprocess.run(["codesign", "--remove-signature", str(binary)], check=True, capture_output=True)
     data = bytearray(binary.read_bytes())
     binary.unlink()
     binary.write_bytes(ios_binary.relink(data, _SamePath(), (GL_WINDOW_SHIM,)))
     binary.chmod(0o755)
     shim = root / GL_WINDOW_SHIM.lstrip("/")
-    subprocess.run(["clang", "-arch", "arm64", "-mcpu=apple-a8", "-mmacosx-version-min=12.0", "-O2", "-fno-objc-arc", "-dynamiclib",
-                    "-Wl,-no_warn_inits", "-install_name", GL_WINDOW_SHIM, "-framework", "Foundation", "-framework", "IOSurface",
-                    "-framework", "QuartzCore", str(Path(__file__).with_name("gl_window_shim.m")), "-o", str(shim)], check=True)
+    _cc("-O2", "-fno-objc-arc", "-dynamiclib", "-Wl,-no_warn_inits", "-install_name", GL_WINDOW_SHIM,
+        "-framework", "Foundation", "-framework", "IOSurface", "-framework", "QuartzCore", str(GL_WINDOW_SRC), "-o", str(shim))
     return [ios_binary.sign(shim), ios_binary.sign(dst)]          # 包签名封住垫片，主程序 cdhash 随包
 
 
 def _add_gl_window(ctx, work, info):
-    """早先生成的层补 OpenGL 窗口垫片。"""
+    """补/重做 OpenGL 窗口垫片（整个渲染器包替换），旧的垫片与渲染器 cdhash 从列表里去掉。"""
     log.log("ipados 层：补 OpenGL 窗口在 GPU 上显示（渲染器垫片）…")
-    hashes = _gl_window(ctx, work / "root", Path(ctx.mount_userland()))
-    info = {**info, "cdhashes": [*info["cdhashes"], *hashes], "gl_window": True}
-    (work / "ipados.json").write_text(json.dumps(info, indent=1) + "\n")
-    return info
+    root = work / "root"
+    old = _cdhashes(root / GL_WINDOW_SHIM.lstrip("/"), root / GL_RENDERER / "Contents/MacOS/AppleMetalOpenGLRenderer")
+    hashes = _gl_window(ctx, root, Path(ctx.mount_userland()))
+    return _save(work, {**info, "cdhashes": _swap_hashes(info, old, hashes), "gl_window": _step_digest(ctx, "gl_window")})
 
 
 def build(ctx):
-    """返回 (改写层根目录, cdhash 列表)；已生成则复用（触摸板守护进程源码变了只重编它）。"""
+    """返回 (改写层根目录, cdhash 列表)；已生成则复用，只重做标记过期的步骤（触摸板守护进程、H.264、GL、Metal 运行库、
+    GL 窗口；标记见 _trackpadd_digest / _step_digest）。"""
     work = work_dir(ctx)
     report = work / "ipados.json"
     if report.exists():
         info = json.loads(report.read_text())
-        digest = hashlib.sha256(TRACKPAD_SRC.read_bytes()).hexdigest()
+        digest = _trackpadd_digest()
         if info.get("trackpadd") != digest:
             daemon = work / "root" / TRACKPAD_DAEMON
-            old = _cdhash(daemon) if daemon.exists() else None
-            info = {"cdhashes": [h for h in info["cdhashes"] if h != old] + [_trackpadd(daemon)], "trackpadd": digest}
-            report.write_text(json.dumps(info, indent=1) + "\n")
+            old = _cdhashes(daemon)
+            info = _save(work, {**info, "cdhashes": _swap_hashes(info, old, [_trackpadd(daemon)]), "trackpadd": digest})
             log.log("ipados 层：触摸板守护进程源码有变，已重编")
         if not info.get("h264"):                 # 早先生成的层没有 H.264 硬解码 bundle：只补这一个
             info = _add_h264(ctx, work, info)
-        if not info.get("gl"):                   # 早先生成的层没有 OpenGL 走 GPU 的部件
+        if info.get("gl") != _step_digest(ctx, "gl"):                 # 没有 OpenGL 走 GPU 的部件，或垫片/中继源码、逻辑有变
             info = _add_gl(ctx, work, info)
-        if not info.get("metal_rt"):             # 早先生成的层没有 iPadOS 的 Metal 头文件与运行库
+        if info.get("metal_rt") != _step_digest(ctx, "metal_rt"):     # 没有 iPadOS 的 Metal 头文件与运行库，或逻辑有变
             info = _add_metal_headers(ctx, work, info)
-        if not info.get("gl_window"):            # 早先生成的层没有 OpenGL 窗口垫片
+        if info.get("gl_window") != _step_digest(ctx, "gl_window"):   # 没有窗口垫片，或垫片源码、改写层渲染器、逻辑有变
             info = _add_gl_window(ctx, work, info)
         return work / "root", info["cdhashes"]
     from patches.lib.dsc_derive.toolchain import setup
@@ -706,12 +798,7 @@ def build(ctx):
         ios_binary.replace_cstring(executable, *MTLCOMPILER_31001)
         executable.chmod(0o755)
         hashes.append(ios_binary.sign(service, ios_binary.entitlements(executable)))
-        shim = root / AGX_SHIM.lstrip("/")
-        shim.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2", "-dynamiclib",
-                        "-install_name", AGX_SHIM, "-lobjc", str(Path(__file__).with_name("agx_shim.c")),
-                        "-o", str(shim)], check=True)
-        hashes.append(ios_binary.sign(shim))
+        hashes.append(_agx_shim(root))                   # 先于驱动主程序签名：驱动包的签名要封住它（_seal_agx）
         plugin = root / MT_PLUGIN / "Contents"
         (plugin / "MacOS").mkdir(parents=True)
         # 工厂 UUID 不能沿用原生的：CFPlugIn 按工厂 UUID 全进程登记，WindowServer 先给触摸屏载入代理，
@@ -722,10 +809,8 @@ def build(ctx):
         info["CFPlugInFactories"] = {MT_PROXY_FACTORY: "IOHIDPlugInFactory"}
         info["CFPlugInTypes"] = {"0516B563-B15B-11DA-96EB-0014519758EF": [MT_PROXY_FACTORY]}  # kIOHIDServicePlugInTypeID
         (plugin / "Info.plist").write_bytes(plistlib.dumps(info))
-        subprocess.run(["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2", "-bundle",
-                        "-framework", "CoreFoundation", "-framework", "IOKit",
-                        str(Path(__file__).with_name("touch_plugin.c")),
-                        "-o", str(plugin / "MacOS/MultitouchHID")], check=True)
+        _cc("-O2", "-bundle", "-framework", "CoreFoundation", "-framework", "IOKit",
+            str(Path(__file__).with_name("touch_plugin.c")), "-o", str(plugin / "MacOS/MultitouchHID"))
         hashes.append(ios_binary.sign(root / MT_PLUGIN))
         hashes.append(_trackpadd(root / TRACKPAD_DAEMON))
         (root / HIDLIB_LINK[0]).parent.mkdir(parents=True, exist_ok=True)
@@ -736,19 +821,17 @@ def build(ctx):
         frameworks.mkdir(parents=True)
         for path, macro in HEVC_SHIMS.values():
             stub = root / path.lstrip("/")
-            subprocess.run(["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2", "-dynamiclib",
-                            f"-D{macro}", "-install_name", path, "-framework", "CoreFoundation",
-                            *(["-Wl,-reexport_framework,IOSurface"] if macro == "IOSURFACE" else []),
-                            str(Path(__file__).with_name("vcp_compat.c")), "-o", str(stub)], check=True)
+            _cc("-O2", "-dynamiclib", f"-D{macro}", "-install_name", path, "-framework", "CoreFoundation",
+                *(["-Wl,-reexport_framework,IOSurface"] if macro == "IOSURFACE" else []),
+                str(Path(__file__).with_name("vcp_compat.c")), "-o", str(stub))
             hashes.append(ios_binary.sign(stub))
         (root / HEVC_BUNDLE / "Contents/Info.plist").write_bytes(plistlib.dumps(HEVC_INFO))
         hashes += _h264_bundle_files(root)
         hashes.append(_glvm_relay(root))
         shim = root / GG_SHIM.lstrip("/")
         shim.parent.mkdir(parents=True)
-        subprocess.run(["clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-O2", "-dynamiclib",
-                        "-install_name", GG_SHIM, "-Wl,-reexport-lSystem",
-                        str(Path(__file__).with_name("gasgauge_compat.c")), "-o", str(shim)], check=True)
+        _cc("-O2", "-dynamiclib", "-install_name", GG_SHIM, "-Wl,-reexport-lSystem",
+            str(Path(__file__).with_name("gasgauge_compat.c")), "-o", str(shim))
         hashes.append(ios_binary.sign(shim))
         hashes += camera.build(ipad, mac, root, ios_binary.sign, ios_binary.entitlements)
         for library in LIBRARIES:
@@ -773,13 +856,13 @@ def build(ctx):
             if library == H264_DECODER:
                 ios_binary.add_exports(binary, H264_EXPORTS)       # 在去签名之后、重签之前
             binary.chmod(0o755)
-            hashes.append(ios_binary.sign(binary))
+            hashes.append(_seal_agx(root) if library == AGX_DRIVER else ios_binary.sign(binary))
         _metal_headers(ipad, root)
         hashes += _gl_window(ctx, root, mac)
         hashes.append(ios_binary.sign(root / HEVC_BUNDLE))          # 封住 Info.plist 与桩库
         hashes.append(ios_binary.sign(root / H264_BUNDLE))
-    report.write_text(json.dumps({"cdhashes": hashes, "trackpadd": hashlib.sha256(TRACKPAD_SRC.read_bytes()).hexdigest(),
-                                  "h264": True, "gl": True, "metal_rt": True, "gl_window": True}, indent=1) + "\n")
+    _save(work, {"cdhashes": hashes, "trackpadd": _trackpadd_digest(), "h264": True,
+                 **{step: _step_digest(ctx, step) for step in STEP_VERSIONS}})
     return root, hashes
 
 

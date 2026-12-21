@@ -13,6 +13,7 @@
  * 解析失败就原样返回插件的模块。
  */
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,21 +32,37 @@ static void *(*memory_buffer)(const char *, size_t, const char *);
 static int (*parse_ir)(void *, void *, void **, char **);
 static void (*dispose_module)(void *);
 
+static pthread_once_t loaded = PTHREAD_ONCE_INIT;
+
+/* LLVM C API 先在插件句柄上找（插件自己及其依赖，即它链接的那份 libLLVM），找不到再退回 RTLD_DEFAULT */
+static void *llvm_symbol(void *handle, const char *name)
+{
+    void *symbol = dlsym(handle, name);
+    return symbol ? symbol : dlsym(RTLD_DEFAULT, name);
+}
+
+/* 只经 pthread_once 调用：全部查完再一起发布，其他线程从 pthread_once 返回后看到的是完整的一组指针；
+ * dlopen 失败时全部保持 NULL（各入口都判空），也不再重试 */
+static void load_once(void)
+{
+    void *handle = dlopen(PLUGIN, RTLD_NOW | RTLD_LOCAL);
+
+    if (!handle)
+        return;
+    plugin_init = dlsym(handle, "oglCodeGenServiceInitialize");
+    plugin_term = dlsym(handle, "oglCodeGenServiceTerminate");
+    plugin_generate = (generate_fn)dlsym(handle, "oglCodeGenServiceGenerateIR");
+    print_module = llvm_symbol(handle, "LLVMPrintModuleToString");
+    dispose_message = llvm_symbol(handle, "LLVMDisposeMessage");
+    memory_buffer = llvm_symbol(handle, "LLVMCreateMemoryBufferWithMemoryRangeCopy");
+    parse_ir = llvm_symbol(handle, "LLVMParseIRInContext");
+    dispose_module = llvm_symbol(handle, "LLVMDisposeModule");
+    plugin = handle;
+}
+
 static void load(void)
 {
-    if (plugin)
-        return;
-    plugin = dlopen(PLUGIN, RTLD_NOW | RTLD_LOCAL);
-    if (!plugin)
-        return;
-    plugin_init = dlsym(plugin, "oglCodeGenServiceInitialize");
-    plugin_term = dlsym(plugin, "oglCodeGenServiceTerminate");
-    plugin_generate = (generate_fn)dlsym(plugin, "oglCodeGenServiceGenerateIR");
-    print_module = dlsym(RTLD_DEFAULT, "LLVMPrintModuleToString");
-    dispose_message = dlsym(RTLD_DEFAULT, "LLVMDisposeMessage");
-    memory_buffer = dlsym(RTLD_DEFAULT, "LLVMCreateMemoryBufferWithMemoryRangeCopy");
-    parse_ir = dlsym(RTLD_DEFAULT, "LLVMParseIRInContext");
-    dispose_module = dlsym(RTLD_DEFAULT, "LLVMDisposeModule");
+    pthread_once(&loaded, load_once);
 }
 
 static void put(char **out, const char *s, size_t n)
@@ -57,9 +74,9 @@ static void put(char **out, const char *s, size_t n)
 /* 参数元数据行：!N = !{i32 K, !"air.buffer"|!"air.texture"|!"air.sampler", …, !"air.location_index", i32 L, …}，补 air.arg_name */
 static void name_argument(const char *line, size_t n, char stage, char **out)
 {
-    const char *kind = NULL, *end, *index;
+    const char *kind = NULL, *end, *index, *digit;
     char name[64], add[96];
-    int location, len;
+    int location = 0, len;
 
     if (n < 4 || line[0] != '!' || memmem(line, n, "air.arg_name", 12)) {
         put(out, line, n);
@@ -78,7 +95,13 @@ static void name_argument(const char *line, size_t n, char stage, char **out)
         put(out, line, n);
         return;
     }
-    location = atoi(index + 27);
+    /* 行不以 NUL 结尾：只在本行范围内读十进制数字（上限防溢出），没有数字就不改 */
+    for (digit = index + 27; digit < line + n && *digit >= '0' && *digit <= '9' && location < 100000; digit++)
+        location = location * 10 + (*digit - '0');
+    if (digit == index + 27) {
+        put(out, line, n);
+        return;
+    }
     if (!strcmp(kind, "buffer")) {
         if (location != 0) {                                  /* 固定功能的状态缓冲（如 12）不改 */
             put(out, line, n);
@@ -162,6 +185,9 @@ void *oglCodeGenServiceGenerateIR(void *context, const void *data, size_t size)
     return adapt(context, plugin_generate ? plugin_generate(context, data, size) : NULL);
 }
 
+/* 已知限制：plugin_data（桌面 GL 的固定功能状态，约 128 字节，实测几乎全 0）被丢弃，只按 GLSL 源生成 IR。iOS 插件没有接收它的
+ * 入口，这里也不解释它的内容；凡是需要把这些状态编进着色器的程序都可能渲染不对（未在机上验证哪些会受影响）。
+ * WithPluginDataAndPluginReturnData 同理，return_data 总是空。 */
 void *oglCodeGenServiceGenerateIRWithPluginData(void *context, const void *data, size_t size, const void *plugin_data, size_t plugin_size)
 {
     (void)plugin_data;

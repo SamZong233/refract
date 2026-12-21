@@ -64,23 +64,138 @@ def block(at):
     return w + list(struct.unpack(f"<{len(data) // 4}I", data))
 
 
+CF_IMAGE = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+CF_SYMBOL = b"_CFStringCreateWithCString"
+
+
+def _uleb(buf, p):
+    v = shift = 0
+    while True:
+        b = buf[p]
+        p += 1
+        v |= (b & 0x7F) << shift
+        shift += 7
+        if b < 0x80:
+            return v, p
+
+
+def _trie_lookup(trie, name):
+    """在 Mach-O 导出 trie 里找 name，返回 (flags, 地址)；找不到返回 None。"""
+    p = 0
+    while True:
+        if p >= len(trie):
+            return None
+        size, q = _uleb(trie, p)
+        if not name:
+            if not size:
+                return None
+            flags, r = _uleb(trie, q)
+            return flags, _uleb(trie, r)[0]
+        q += size
+        count, q = trie[q], q + 1
+        for _ in range(count):
+            end = trie.index(b"\0", q)
+            edge = bytes(trie[q:end])
+            child, q = _uleb(trie, end + 1)
+            if name.startswith(edge):
+                name, p = name[len(edge):], child
+                break
+        else:
+            return None
+
+
+def _export(cache, image, symbol):
+    """缓存里 image 导出的 symbol 的地址（只认普通导出）；解析不了就报错。"""
+    m = cache.f[0]
+    io, ic = struct.unpack_from("<II", m, 0x18)
+    if not io:
+        io, ic = struct.unpack_from("<II", m, 0x1C0)
+    base = None
+    for i in range(ic):
+        addr, _, _, poff, _ = struct.unpack_from("<QQQII", m, io + 32 * i)
+        if bytes(m[poff:poff + len(image) + 1]) == image.encode() + b"\0":
+            base = addr
+            break
+    if base is None:
+        raise ValueError(f"缓存里没有 {image}")
+    f, o = cache.loc(base)
+    if f is None:
+        raise ValueError(f"{image} 头 {base:#x} 不在缓存映射里")
+    nc = struct.unpack_from("<I", f, o + 16)[0]
+    p, link, exports = o + 32, None, None
+    for _ in range(nc):
+        c, l = struct.unpack_from("<II", f, p)
+        if c == 0x19 and bytes(f[p + 8:p + 24]).rstrip(b"\0") == b"__LINKEDIT":
+            link = struct.unpack_from("<QQQ", f, p + 24)            # vmaddr, vmsize, fileoff
+        elif c == 0x80000022:                                      # LC_DYLD_INFO_ONLY
+            exports = struct.unpack_from("<II", f, p + 40)
+        elif c == 0x80000033:                                      # LC_DYLD_EXPORTS_TRIE
+            exports = struct.unpack_from("<II", f, p + 8)
+        p += l
+    if link is None or not exports or not exports[1]:
+        raise ValueError(f"{image} 没有 __LINKEDIT 或导出表")
+    va = link[0] + exports[0] - link[2]
+    tf, to = cache.loc(va)
+    tend, tendo = cache.loc(va + exports[1] - 1)
+    if tf is None or tend is not tf or tendo != to + exports[1] - 1:
+        raise ValueError(f"{image} 导出表 {va:#x} 不在同一缓存映射里")
+    try:
+        hit = _trie_lookup(bytes(tf[to:to + exports[1]]), symbol)
+    except (IndexError, ValueError) as e:
+        raise ValueError(f"{image} 导出表解析失败：{e}") from None
+    if hit is None or hit[0] & 0x1F:                               # 要普通导出（非 re-export/stub/TLS/absolute/weak）
+        raise ValueError(f"{image} 没有普通导出 {symbol.decode()}（{hit}）")
+    return base + hit[1]
+
+
+def _b_target(pc, word):
+    off = (word & 0x3FFFFFF) << 2
+    return pc + (off - (1 << 28) if off & (1 << 27) else off)
+
+
+def _words(cache, at, n):
+    """at 起 n 个字；有不在映射里的返回 None。"""
+    out = []
+    for i in range(n):
+        f, o = cache.loc(at + 4 * i)
+        if f is None:
+            return None
+        out.append(struct.unpack_from("<I", f, o)[0])
+    return out
+
+
 def apply(paths):
     cache = L.Cache(paths, write=True)
     f, off = cache.loc(SITE)
+    if f is None:
+        raise ValueError(f"{SITE:#x} 不在缓存映射里")
     word = struct.unpack_from("<I", f, off)[0]
     if word != SITE_WORD:
-        if (word >> 26) == 5:
-            return []                                  # 已打过
+        if (word >> 26) == 5:                                      # 已是 b：确认跳到的是本补丁的跳板
+            at = _b_target(SITE, word)
+            expect = block(at)
+            if _words(cache, at, len(expect)) == expect:
+                return []                                          # 已打过
+            raise ValueError(f"{SITE:#x} 已被改成跳到 {at:#x} 的 b，但那里不是本补丁的跳板（别的补丁改过或缓存版本不对）")
         raise ValueError(f"{SITE:#x} 原指令不符（缓存版本不对）")
+    cf = _export(cache, CF_IMAGE, CF_SYMBOL)
+    if cf != CF_STRING_CREATE:
+        raise ValueError(f"CFStringCreateWithCString 在这份缓存里是 {cf:#x}，不是 {CF_STRING_CREATE:#x}（缓存版本不对）")
     zone = min((z for z in L.free_zones(cache) if abs(z[0] - SITE) < 100 << 20 and z[1] - z[0] >= 0x30 + 4 * 20),
-               key=lambda z: abs(z[0] - SITE))
+               key=lambda z: abs(z[0] - SITE), default=None)
+    if zone is None:
+        raise ValueError(f"{SITE:#x} 附近 ±100 MiB 内没有放得下 GL 渲染器跳板的全零区（gl_renderer 必须打上）")
     at = zone[0] + 0x20
     words = block(at)
-    changed = []
-    for i, x in enumerate(words):
+    # 先全部检查（都在映射里、都是 0），再写，免得中途失败留下半个跳板
+    locs = []
+    for i in range(len(words)):
         bf, bo = cache.loc(at + 4 * i)
-        if struct.unpack_from("<I", bf, bo)[0] != 0:
+        if bf is None or struct.unpack_from("<I", bf, bo)[0] != 0:
             raise ValueError(f"{at + 4 * i:#x} 不是空闲区")
+        locs.append((bf, bo))
+    changed = []
+    for (bf, bo), x in zip(locs, words):
         struct.pack_into("<I", bf, bo, x)
         changed.append((cache.paths[cache.f.index(bf)], bo))
     struct.pack_into("<I", f, off, L.enc_b(SITE, at))
