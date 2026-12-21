@@ -85,7 +85,8 @@ typedef struct { const site *S; int id, native; long iters; uint64_t *cell; vola
 static void prep(st *s) { for (int i = 0; i < 31; i++) s->r[i] = rnd() | 0x1000; s->nzcv = 0; s->sp = 0; }
 static uint64_t G(const site *S, uint64_t g) { return S->sz == 3 ? 0 : g & ~((1ull << (8 << S->sz)) - 1); }   // 窄操作时寄存器高位放垃圾
 static uint64_t M(const site *S, uint64_t v) { return S->sz == 3 ? v : v & ((1ull << (8 << S->sz)) - 1); }   // 宽度 0 b、1 h、2 w、3 x
-// 每种形状能做的并发场景：1 ldadd 计数，2 CAS +1，3 跳板加锁，4 跳板解锁，5 CASP 双计数；
+// 每种形状能做的并发场景：1 ldadd 计数，2 CAS +1，3 跳板加锁，4 跳板解锁，5 CASP 双计数，
+// 6 位操作（ldset/ldclr/ldeor：每个线程只动自己那一位，同一个字里有别的线程的位，丢一次更新就会弄错别人的位）；
 // 0 = 寄存器与地址或彼此重合，没法构造（这些形状只由 equal 覆盖）。
 static int scenario(const site *S) {
   int s = S->s, t = S->t, n = S->n;
@@ -94,11 +95,20 @@ static int scenario(const site *S) {
     for (int i = 0; i < 5; i++) for (int j = i + 1; j < 5; j++) if (r[i] == r[j]) return 0;
     return 5;
   }
+  if (S->kind >= 4) return s != n && s != 31 ? 6 : 0;               // t == n 可以：每次调用都重新装地址，旧值从 t 读
   if (S->kind == 2) return s != n && s != 31 ? 1 : 0;
   if (S->kind == 1) return s == 31 || (s != n && s != t) ? 4 : 0;          // swp：写 0 解锁（wzr 或 Rs = 0）
   if (s == 31 || s == n || t == n || (s == t && t != 31)) return 0;        // cas：需要能单独设置"期望值"寄存器
   if (t == 31) return 4;                                                   // cas -> 0：解锁
   return S->acq ? 3 : 2;
+}
+static uint64_t aop(const site *S, uint64_t *p, int op, uint64_t v) {   // C 侧的原子位操作：0 or，1 and-not，2 xor；返回旧值
+  switch (S->sz) {
+    case 3: return op == 0 ? __atomic_fetch_or(p, v, __ATOMIC_ACQ_REL) : op == 1 ? __atomic_fetch_and(p, ~v, __ATOMIC_ACQ_REL) : __atomic_fetch_xor(p, v, __ATOMIC_ACQ_REL);
+    case 2: { uint32_t *q = (uint32_t *)p, w = (uint32_t)v; return op == 0 ? __atomic_fetch_or(q, w, __ATOMIC_ACQ_REL) : op == 1 ? __atomic_fetch_and(q, ~w, __ATOMIC_ACQ_REL) : __atomic_fetch_xor(q, w, __ATOMIC_ACQ_REL); }
+    case 1: { uint16_t *q = (uint16_t *)p, w = (uint16_t)v; return op == 0 ? __atomic_fetch_or(q, w, __ATOMIC_ACQ_REL) : op == 1 ? __atomic_fetch_and(q, (uint16_t)~w, __ATOMIC_ACQ_REL) : __atomic_fetch_xor(q, w, __ATOMIC_ACQ_REL); }
+    default: { uint8_t *q = (uint8_t *)p, w = (uint8_t)v; return op == 0 ? __atomic_fetch_or(q, w, __ATOMIC_ACQ_REL) : op == 1 ? __atomic_fetch_and(q, (uint8_t)~w, __ATOMIC_ACQ_REL) : __atomic_fetch_xor(q, w, __ATOMIC_ACQ_REL); }
+  }
 }
 static void *worker(void *p) {
   arg *a = p; const site *S = a->S; fn f = a->native ? S->nat : S->det; st s, e; prep(&e);
@@ -115,6 +125,18 @@ static void *worker(void *p) {
         if (M(S, s.r[S->s]) == lo && M(S, s.r[S->s + 1]) == hi) { a->nseen++; break; }
         a->retries++;
       }
+      continue;
+    }
+    if (sc == 6) {                                             // 位操作：本线程的位，旧值必须符合预期
+      uint64_t bit = 1ull << (a->id % (8 << S->sz)), old;
+      #define RUN(v) (s = e, s.r[S->s] = (v) | G(S, 0x6c6c6c6c6c6c6c00ull), s.r[S->n] = (uint64_t)a->cell, call(f, &s), M(S, S->t == 31 ? bit * want : s.r[S->t]))
+      int want;
+      // 除了检查旧值，还要确认这次操作真的写进去了（STXR 失败不重试的跳板，旧值看起来也对）
+      if (S->kind == 6) { want = 0; old = RUN(bit); if (((old & bit) != 0) != want) a->retries = -1000000; if (!(aop(S, a->cell, 1, bit) & bit)) a->retries = -1000000; }
+      else if (S->kind == 4) { if (aop(S, a->cell, 0, bit) & bit) a->retries = -1000000; want = 1; old = RUN(bit); if (((old & bit) != 0) != want) a->retries = -1000000; }
+      else { want = 0; old = RUN(bit); if (((old & bit) != 0) != want) a->retries = -1000000; want = 1; old = RUN(bit); if (((old & bit) != 0) != want) a->retries = -1000000; }
+      #undef RUN
+      a->nseen++;
       continue;
     }
     if (sc == 1) {                                             // ldadd +1：每个旧值只能出现一次
@@ -169,7 +191,10 @@ static int conc(int F, long I) {
     for (int i = 0; i < F; i++) { A[i] = (arg){S, i, mode == 1 ? 1 : mode == 2 ? 0 : (i & 1), I, cell, &guarded, malloc(I * 4), 0, 0}; pthread_create(&th[i], 0, worker, &A[i]); }
     long retries = 0, nseen = 0; for (int i = 0; i < F; i++) { pthread_join(th[i], 0); retries += A[i].retries; nseen += A[i].nseen; }
     const char *what; int ok;
-    if (scenario(S) == 5) {
+    if (scenario(S) == 6) {
+      what = S->kind == 6 ? "ldset 位" : S->kind == 4 ? "ldclr 位" : "ldeor 位";
+      ok = retries >= 0 && M(S, cell[0]) == 0 && nseen == total;
+    } else if (scenario(S) == 5) {
       what = "casp 双计数";
       uint64_t lo = S->sf ? cell[0] : ((uint32_t *)cell)[0], hi = S->sf ? cell[1] : ((uint32_t *)cell)[1];
       ok = lo == (uint64_t)total && hi == (uint64_t)total;

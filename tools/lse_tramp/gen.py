@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from patches.device.t7001.macos12.impl.rootfs import lse_tramp as L     # noqa: E402
 
-KIND = {"cas": 0, "swp": 1, "ldadd": 2, "casp": 3}
+KIND = {"cas": 0, "swp": 1, "ldadd": 2, "casp": 3, "ldclr": 4, "ldeor": 5, "ldset": 6}
 
 
 def norm(words, blk, va):

@@ -6,7 +6,8 @@ swift_retain/swift_release、objc_retain/release、CFRetain/Release、os_unfair_
 
 做法（全部在构建时对用户自己的缓存算，不写死地址）：
 - 只处理 WHITELIST 里的镜像（系统基础库、界面、音视频、网络、WebKit/JSC、Swift/SwiftUI 等），只看 __text 之类的代码节；
-- 形式：CAS/CASA/CASL/CASAL（字节、半字、字、双字）、CASP（双字对、四字对）、LDADD*、SWP*；FCMP(E) Hn、FMOV Hd,#imm；其余不动；
+- 形式：CAS/CASA/CASL/CASAL（字节、半字、字、双字）、CASP（双字对、四字对）、LDADD*、LDSET*、LDCLR*、LDEOR*、SWP*；FCMP(E) Hn、FMOV Hd,#imm；
+  LDSMAX 等比较类要改 NZCV，不动；
 - 内存序照搬：acquire -> LDAXR，release -> STLXR；不改 NZCV（比较用 EOR+CBNZ）；LDXR 与 STXR 之间不访存；
   CASP 比较失败时把读到的值原样 STXP 回去，保证返回的旧值是原子读到的（同 LLVM 无 LSE 时的展开）；
 - 临时寄存器：先找确定已死的（保守活跃性分析：文本分析与 capstone 的读集合取并集，800 条内看不完一律当活着），
@@ -32,7 +33,8 @@ VideoToolbox AVFCore AVFoundation AudioToolbox AudioToolboxCore CoreAudio CFNetw
 CoreUI ViewBridge UIFoundation WebKit WebCore JavaScriptCore WebKitLegacy CoreServicesInternal CarbonCore OSServices AE
 SystemConfiguration IOKit CoreDisplay ColorSync CoreImage CoreSVG RenderBox Accelerate vImage libvDSP AppleJPEG
 GPUWrangler AGXMetalA8X IOAccelerator DesktopServicesPriv FinderKit AudioSession caulk TextInput
-SwiftUI AttributeGraph Combine""".split())
+SwiftUI AttributeGraph Combine
+FontServices CoreAutoLayout RunningBoardServices HIServices ATS vecLib CoreData""".split())
 LIB_PREFIXES = ("/usr/lib/system/", "/usr/lib/swift/", "/usr/lib/libobjc", "/usr/lib/libc++", "/usr/lib/libSystem", "/usr/lib/libz",
                 "/usr/lib/libxml2", "/usr/lib/libsqlite3", "/usr/lib/libicucore", "/usr/lib/libnetwork")
 
@@ -42,8 +44,8 @@ def wanted(path):
         return False
     if path.startswith(LIB_PREFIXES):
         return True
-    m = re.search(r"/([^/]+)\.framework/", path)
-    return bool(m) and m.group(1) in FRAMEWORKS
+    # 嵌套的子框架（CoreServices 里的 CarbonCore、Carbon 里的 HIToolbox、Accelerate 里的 vecLib……）看路径上的每一层
+    return any(name in FRAMEWORKS for name in re.findall(r"/([^/]+)\.framework/", path))
 
 
 def tier(path):
@@ -178,7 +180,7 @@ def decode(w):
     if (w & 0x3FA07C00) == 0x08A07C00:                                                             # CAS
         return dict(kind="cas", size=size, sf=size == 3, acq=bool(w >> 22 & 1), rel=bool(w >> 15 & 1), s=s, t=t, n=n)
     if (w & 0x3F200C00) == 0x38200000:                                                             # LD<op>/SWP
-        kind = {0: "ldadd", 8: "swp"}.get((w >> 12) & 15)
+        kind = {0: "ldadd", 1: "ldclr", 2: "ldeor", 3: "ldset", 8: "swp"}.get((w >> 12) & 15)
         if kind:
             return dict(kind=kind, size=size, sf=size == 3, acq=bool(w >> 23 & 1), rel=bool(w >> 22 & 1), s=s, t=t, n=n)
     return None
@@ -210,6 +212,8 @@ E = dict(
     eor=lambda sf, d, n, m: (0xCA000000 if sf else 0x4A000000) | m << 16 | n << 5 | d,
     mov=lambda sf, d, m: (0xAA0003E0 if sf else 0x2A0003E0) | m << 16 | d,
     add=lambda sf, d, n, m: (0x8B000000 if sf else 0x0B000000) | m << 16 | n << 5 | d,
+    orr=lambda sf, d, n, m: (0xAA000000 if sf else 0x2A000000) | m << 16 | n << 5 | d,
+    bic=lambda sf, d, n, m: (0x8A200000 if sf else 0x0A200000) | m << 16 | n << 5 | d,
     sub=lambda sf, d, n, m: (0xCB000000 if sf else 0x4B000000) | m << 16 | n << 5 | d,
 )
 CLREX = 0xD5033F5F
@@ -254,6 +258,8 @@ def need(d):
         return 3
     if d["kind"] == "cas":
         return 1
+    if d["kind"] in ("ldset", "ldclr"):                      # 不可逆：旧值另存一个寄存器
+        return 2 if d["t"] not in (31, d["s"], d["n"]) else 3
     return 1 if d["t"] not in (31, d["s"], d["n"]) else 2
 
 
@@ -347,24 +353,46 @@ def gen(d, tmp, spill):
                 a.w(E["mov"](sf, t, y))
         restore()
         a.back()
-    else:                                                                                          # ldadd
+    elif d["kind"] in ("ldset", "ldclr"):                                                          # 新值 = 旧值 | s / 旧值 & ~s
+        op = E["orr"] if d["kind"] == "ldset" else E["bic"]
+        if t not in (31, s, n):                       # t 兼作 STXR 状态，旧值在 y
+            x, y = tmp[0], tmp[1]
+            a.label(1)
+            a.w(E["ldx"](sz, acq, y, n))
+            a.w(op(sf, x, y, s))
+            a.w(E["stx"](sz, rel, t, x, n))
+            a.cbnz(False, t, 1)
+            a.w(E["mov"](sf, t, y))
+        else:
+            x, y, c = tmp
+            a.label(1)
+            a.w(E["ldx"](sz, acq, y, n))
+            a.w(op(sf, x, y, s))
+            a.w(E["stx"](sz, rel, c, x, n))
+            a.cbnz(False, c, 1)
+            if t != 31:
+                a.w(E["mov"](sf, t, y))
+        restore()
+        a.back()
+    else:                                                                                          # ldadd / ldeor（可逆：旧值 = 新值 -/^ s）
+        fwd, inv = (E["add"], E["sub"]) if d["kind"] == "ldadd" else (E["eor"], E["eor"])
         if t not in (31, s, n):
             x = tmp[0]
             a.label(1)
             a.w(E["ldx"](sz, acq, t, n))
-            a.w(E["add"](sf, x, t, s))
+            a.w(fwd(sf, x, t, s))
             a.w(E["stx"](sz, rel, t, x, n))
             a.cbnz(False, t, 1)
-            a.w(E["sub"](sf, t, x, s))
+            a.w(inv(sf, t, x, s))
         else:
             x, y = tmp[0], tmp[1]
             a.label(1)
             a.w(E["ldx"](sz, acq, y, n))
-            a.w(E["add"](sf, x, y, s))
+            a.w(fwd(sf, x, y, s))
             a.w(E["stx"](sz, rel, y, x, n))
             a.cbnz(False, y, 1)
             if t != 31:
-                a.w(E["sub"](sf, t, x, s))
+                a.w(inv(sf, t, x, s))
         restore()
         a.back()
     return a
