@@ -27,8 +27,11 @@ from patches.lib.kernel import Kernel
 
 CHECK = 0xfffffff00620b084
 CHECK_HEAD = (0xD100C3FF, 0xA9014FF4)               # sub sp, sp, #0x30; stp x20, x19, [sp, #0x10]
-ENT_NAME = 0xfffffff0056d209f                       # CHECK 里 adrp/add 取的 entitlement 名
+ENT_NAME = 0xfffffff0056d209f                       # 原始内核里 CHECK 的 adrp/add 取的 entitlement 名（仅作说明）
 ENT_TEXT = b"com.apple.wlan.authentication\0"
+# 字符串在 IO80211Family 的 __cstring（__PRELINK_TEXT 内）；kc.macos_kextport 扩容会把 __PRELINK_TEXT 整段下移，
+# 所以不能按固定地址读，改为从 CHECK 里的 adrp+add 解码出实际引用的地址再核对内容。
+ENT_SCAN_WORDS = 32                                 # 在 CHECK 开头这么多条指令里找 adrp+add
 FALLBACK = 0xfffffff00620b0dc                       # bl proc_pid 桩；后两条 cmp w0, #0; cset w8, eq
 FALLBACK_WORDS = (0x9403221B, 0x7100001F, 0x1A9F17E8)
 PROC_PID_GOT = 0xfffffff006e8b778                   # 那个桩取的 GOT 项，应当是 _proc_pid
@@ -44,6 +47,26 @@ SITES = (
                                     (4, 0x37000160))),        # tbnz w0, #0, 放行
 )
 STUB_WORDS = 10                                     # 64 位版的长度；32 位版少两条，按 10 条分配
+
+
+def _adrp_add_targets(word, pc0, count):
+    """CHECK 开头 count 条指令里所有 adrp xN + add xN, xN, #imm 组合指向的地址。"""
+    words = [word(pc0 + 4 * i) for i in range(count)]
+    found = []
+    for i, w in enumerate(words):
+        if w & 0x9F000000 != 0x90000000:                                # adrp
+            continue
+        rd = w & 31
+        imm = ((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2)
+        if imm & (1 << 20):
+            imm -= 1 << 21
+        page = ((pc0 + 4 * i) & ~0xFFF) + (imm << 12)
+        for j in range(i + 1, min(i + 4, count)):
+            v = words[j]
+            if v & 0xFF800000 == 0x91000000 and (v >> 5) & 31 == rd and v & 31 == rd:   # add xN, xN, #imm12（sh=0）
+                found.append((page + ((v >> 10) & 0xFFF)) & 0xFFFFFFFFFFFFFFFF)
+                break
+    return found
 
 
 def _b(pc, target, link=False):
@@ -92,8 +115,15 @@ class WlanIoctlOpen(Patch):
         word = lambda va: struct.unpack_from("<I", data, kernel.offset(va, 4))[0]
         if tuple(word(CHECK + 4 * i) for i in range(2)) != CHECK_HEAD:
             raise ValueError("IO80211 ioctl 权限检查函数变化")
-        if kernel.read(ENT_NAME, len(ENT_TEXT)) != ENT_TEXT:
-            raise ValueError("IO80211 ioctl 权限检查查的 entitlement 变化")
+        ents = []
+        for va in _adrp_add_targets(word, CHECK, ENT_SCAN_WORDS):
+            try:
+                if kernel.read(va, len(ENT_TEXT)) == ENT_TEXT:
+                    ents.append(va)
+            except ValueError:
+                pass
+        if len(ents) != 1:
+            raise ValueError(f"IO80211 ioctl 权限检查查的 entitlement 变化（CHECK 里指向 {ENT_TEXT[:-1].decode()} 的引用有 {len(ents)} 处）")
         if tuple(word(FALLBACK + 4 * i) for i in range(3)) != FALLBACK_WORDS:
             raise ValueError("IO80211 ioctl 权限检查的兜底判断变化")
         symbols = kernel.symbols()
