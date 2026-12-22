@@ -19,13 +19,18 @@
 // 2) 自动亮度（--auto，或偏好 Auto=YES）：
 //    - 环境光：IOHIDEventSystemClient 匹配 PrimaryUsagePage 0xff00 / PrimaryUsage 4（环境光传感器），
 //      ReportInterval 1 s，事件回调驱动，不轮询；找不到传感器就不做自动（下限照常）；
-//    - 滤波：ln(lux+1) 上做指数平滑，变亮 τ=3 s、变暗 τ=5 s（先亮后暗）；滤波后的照度与上次采用的照度差超过
-//      ±15% 才重算目标（迟滞），避免来回抖；
+//    - 滤波：ln(lux+1) 上做指数平滑，变亮、变暗 τ 都是 10 s（上机反馈调亮、调暗都要更柔和）；滤波后的照度与上次采用的
+//      照度差超过 ±15% 才重算目标（迟滞），避免来回抖；
 //    - 曲线：滑块值 = 0.15 + 0.25·log10(lux+1) + 用户偏移，夹在 [下限, 1]（滑块本身已是感知刻度，
 //      对数照度线性映射到滑块即对数域曲线；约 1 lux→0.23、25→0.50、300→0.77、≥3000→1.0）；
+//    - 渐变：新目标不一下跳过去，而是在主运行循环上约 30 Hz 一步步写滑块，三次曲线缓入缓出，时长按滑块距离取
+//      RAMP_MIN～RAMP_MAX（1.5～3 s）；渐变途中来了新目标，从当前值、带着当前速度接着走（不回旧起点，也不急停）；
+//      定时器只在渐变时走。唤醒/启动后第一次调整先等 WAKE_QUIET（系统恢复亮度）过去，再用 RAMP_FIRST（0.8 s）快速到位；
+//      每一步都算"自己设的"（延长 OURS_WINDOW），不会被学成偏移；读数离开最近几步写下的值（有人改了亮度）就立刻停下
+//      让路，有输入则当作用户调的照常学偏移；拉回下限、熄屏、暂停、CoreBrightness 自动亮度打开时也停；不低于滑块下限；
 //    - 输出走 DisplayServicesSetBrightness：系统的亮度滑块随之同步；用户自己拖滑块时记下与曲线的差作为
 //      偏移（UserOffset，存偏好），之后的自动亮度都带上这个偏移。只学用户触发的变化：USER_RECENT 秒内有过输入，
-//      且不在自己设亮度后的 OURS_WINDOW、唤醒后的 WAKE_QUIET 内，熄屏/暂停时也不学（系统变暗、恢复不算用户调的）；
+//      且不在自己设亮度（含渐变全程）后的 OURS_WINDOW、唤醒后的 WAKE_QUIET 内，熄屏/暂停时也不学（系统变暗、恢复不算用户调的）；
 //    - CoreBrightness 自己的"自动调节亮度"开着时（BrightnessSystemClient 的 DisplayBrightnessAuto 为真）不动，
 //      免得两边抢；
 //    - 系统睡眠、显示器睡眠时把 HID 客户端从运行循环摘下（不再被环境光事件唤醒），唤醒后挂回并用第一笔读数重置滤波。
@@ -60,7 +65,16 @@ extern CFIndex IOHIDEventGetIntegerValue(EventRef, int);
 
 enum { ALS_EVENT = 12 };                                // kIOHIDEventTypeAmbientLightSensor；Level 字段 = 12<<16
 #define PREF_DOMAIN CFSTR("com.refract.autobrightness")
-static const double TAU_UP = 3.0, TAU_DOWN = 5.0, HYSTERESIS = 0.15, OURS_WINDOW = 1.5;
+// 秒：环境光读数的平滑时间常数。上机反馈调亮（原 3 秒）、调暗（原 5 秒）都太急，都放慢到 10 秒
+static const double TAU_UP = 10.0, TAU_DOWN = 10.0, HYSTERESIS = 0.15, OURS_WINDOW = 1.5;
+// 自动亮度渐变（秒）：时长按滑块距离在 RAMP_MIN～RAMP_MAX 间线性取，距离 ≥ RAMP_FULL（滑块单位）取满；唤醒/启动后
+// 第一次用 RAMP_FIRST；每 RAMP_STEP 走一步（约 30 Hz），一步变化不到 RAMP_MIN_STEP（滑块单位）就不写
+static const double RAMP_MIN = 1.5, RAMP_MAX = 3.0, RAMP_FULL = 0.3, RAMP_FIRST = 0.8, RAMP_STEP = 1.0 / 30;
+static const double RAMP_MIN_STEP = 0.001;
+// 渐变途中判断"有人改了亮度"：读数超出最近 RAMP_HIST 步（约 0.27 秒，给 CoreBrightness 自己的平滑、读数量化留余量）
+// 写下的值的范围 RAMP_SLACK 以上
+enum { RAMP_HIST = 8 };
+static const float RAMP_SLACK = 0.02f;
 static const double CURVE_BASE = 0.15, CURVE_SLOPE = 0.25, OFFSET_LIMIT = 0.5;
 // 秒：两次拉回下限的最短间隔；唤醒后系统恢复亮度的时间；多久没有输入算系统变暗；变暗期间的复查间隔；
 // 变暗后用户重新操作、等系统恢复亮度的时间；多久内有过输入才算用户调的亮度
@@ -100,8 +114,17 @@ static float seen_slider = -1;                          // 上次设的或读到
 static id cb_client;
 static double cb_checked_at = -1e9;
 static BOOL cb_auto;
+// 渐变：当前段是三次 Hermite 曲线，从 ramp_from（起点速度 ramp_v0，滑块/秒）到 ramp_to（终点速度 0），
+// ramp_start 开始、历时 ramp_dur；ramp_value 是上一步写下的值，ramp_hist 是最近几步写下的值（环形）
+static CFRunLoopTimerRef ramp_timer;                    // 只在自动亮度开着时创建；不渐变时停在远期，不唤醒
+static BOOL ramping;
+static double ramp_from, ramp_to, ramp_v0, ramp_start, ramp_dur, ramp_value;
+static float ramp_hist[RAMP_HIST];
+static unsigned ramp_hist_i;
 
 static double now(void) { return CFAbsoluteTimeGetCurrent(); }
+
+static double clamp(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 static double pref_double(CFStringRef key, double fallback) {
     CFPropertyListRef v = CFPreferencesCopyAppValue(key, PREF_DOMAIN);
@@ -160,6 +183,95 @@ static double idle_seconds(void) {
 
 static BOOL display_off(void) { return paused || CGDisplayIsAsleep(display); }
 
+static void on_brightness_changed(void);
+
+// ---- 自动亮度渐变（全部在主线程：环境光回调、亮度通知、各定时器都挂在主运行循环上，不需要加锁）----
+
+static void stop_ramp(void) {
+    if (!ramping) return;
+    ramping = NO;
+    CFRunLoopTimerSetNextFireDate(ramp_timer, now() + 1e9);  // 停到远期；最后一步之后 OURS_WINDOW 内仍算自己设的
+}
+
+// 当前段在时刻 t 的滑块值与速度（滑块/秒）。ramp_v0 = 0 时就是 smoothstep（缓入缓出）
+static double ramp_pos(double t, double *vel) {
+    double s = clamp((t - ramp_start) / ramp_dur, 0, 1), s2 = s * s, s3 = s2 * s, d = ramp_to - ramp_from;
+    if (vel) *vel = 6 * (s - s2) * d / ramp_dur + (3 * s2 - 4 * s + 1) * ramp_v0;
+    return ramp_from + (3 * s2 - 2 * s3) * d + (s3 - 2 * s2 + s) * ramp_dur * ramp_v0;
+}
+
+// 渐变到 target。没在渐变：从当前读数出发；正在渐变：从曲线的当前位置、带着当前速度出发（不回到旧起点）。
+// quick：唤醒/启动后第一次调整，用 RAMP_FIRST 尽快到位
+static void ramp_to_target(double target, BOOL quick) {
+    if (!ramp_timer) return;
+    double t = now(), from, v0 = 0;
+    if (ramping) {
+        if (fabs(target - ramp_to) < 0.005) return;     // 终点几乎没变：照原来的段走
+        from = ramp_pos(t, &v0);
+    } else {
+        float cur;
+        if (ds_get(display, &cur) != 0 || fabsf(cur - (float)target) < 0.005f) return;
+        from = ramp_value = cur;
+        for (int i = 0; i < RAMP_HIST; i++) ramp_hist[i] = cur;
+    }
+    double d = target - from, dist = fabs(d);
+    double dur = quick ? RAMP_FIRST : RAMP_MIN + (RAMP_MAX - RAMP_MIN) * fmin(dist / RAMP_FULL, 1);
+    // 起点速度：与新方向相反就归零（先停住再往回走）；同向限到 3·距离/时长（Fritsch–Carlson 条件），
+    // 曲线单调，不越过终点，也不会掉到起点以下——起点、终点都不低于下限，整段就不低于下限
+    double a = dist > 1e-6 ? v0 * dur / d : 0;
+    ramp_v0 = a <= 0 ? 0 : a > 3 ? 3 * d / dur : v0;
+    ramp_from = from;
+    ramp_to = target;
+    ramp_start = t;
+    ramp_dur = dur;
+    if (!ramping) {
+        ramping = YES;
+        CFRunLoopTimerSetNextFireDate(ramp_timer, t);   // 马上走第一步，之后每 RAMP_STEP 一步
+    }
+}
+
+// 渐变途中读数离开了最近几步写下的值：有人（多半是用户）改了亮度，立刻停下让路。返回是否让路了。
+// 有输入时提前结束忽略窗口，让这次变化马上按用户调的学偏移（读数已不是自己写的值）
+static BOOL ramp_yield_if_foreign(void) {
+    float cur;
+    if (!ramping || ds_get(display, &cur) != 0) return NO;
+    float lo = ramp_hist[0], hi = ramp_hist[0];
+    for (int i = 1; i < RAMP_HIST; i++) {
+        lo = fminf(lo, ramp_hist[i]);
+        hi = fmaxf(hi, ramp_hist[i]);
+    }
+    if (cur >= lo - RAMP_SLACK && cur <= hi + RAMP_SLACK) return NO;
+    stop_ramp();
+    BOOL user = idle_seconds() <= USER_RECENT;
+    if (user) ours_until = now();
+    os_log(logger, "渐变途中亮度被改（滑块 %.3f，写的是 %.3f，%{public}s），停止渐变", cur, ramp_value,
+           user ? "有输入，按用户调的处理" : "没有输入");
+    return YES;
+}
+
+static void on_ramp_tick(CFRunLoopTimerRef timer, void *info) {
+    (void)timer; (void)info;
+    if (!ramping) return;
+    if (!auto_mode || display_off() || cb_auto) {       // 熄屏、暂停、CoreBrightness 接手：不再写
+        stop_ramp();
+        return;
+    }
+    if (ramp_yield_if_foreign()) {                      // 用户的那次通知可能落在忽略窗口里被跳过了，这里补学一次
+        on_brightness_changed();
+        return;
+    }
+    double t = now(), v = clamp(ramp_pos(t, NULL), floor_slider, 1.0);
+    BOOL done = t >= ramp_start + ramp_dur;
+    if (done) stop_ramp();
+    if (fabs(v - ramp_value) >= (done ? 1e-6 : RAMP_MIN_STEP)) {
+        ramp_value = v;
+        ramp_hist[ramp_hist_i++ % RAMP_HIST] = (float)v;
+        set_slider(v);                                  // 内含 mark_ours：每一步都延长忽略窗口
+    } else {
+        mark_ours();                                    // 这一步变化太小不写，也照样延长
+    }
+}
+
 // 低于下限就拉回。返回是否低于下限（拉回了、被限速、或推迟了都算），是则不学偏移。
 // 熄屏/暂停时不拉（唤醒时 pause_all 排补查）；"刚是自己设的"不是跳过的理由。
 static BOOL enforce_floor(void) {
@@ -204,8 +316,9 @@ static BOOL enforce_floor(void) {
         arm_recheck(floor_pulled_at + gap);
         return YES;
     }
+    stop_ramp();                                        // 下限优先：要拉回就停掉渐变，免得下一步又写回去
     floor_pulled_at = t;
-    near_pulls = almost ? (near_pulls < 16 ? near_pulls + 1 : near_pulls) : 0;
+    near_pulls =almost ? (near_pulls < 16 ? near_pulls + 1 : near_pulls) : 0;
     if (linear_low) {
         mark_ours();
         ds_set_linear(display, floor_linear);
@@ -243,11 +356,14 @@ static void heal_pause(void) {
     pause_all(NO);
 }
 
+static void apply_auto(void);
+
 static void on_recheck(CFRunLoopTimerRef timer, void *info) {
     (void)timer; (void)info;
     recheck_at = 0;
     heal_pause();
     enforce_floor();                                    // 只查下限，不学偏移（这不是一次亮度变化）
+    apply_auto();                                       // 唤醒后 WAKE_QUIET 内推迟的第一次自动调整，到点补上
     double pending = fmax(ours_until, quiet_until);     // 被更早的补查顶掉的窗口结束补查，补排回来
     if (recheck_at == 0 && !display_off() && pending > now()) arm_recheck(pending);
 }
@@ -255,8 +371,6 @@ static void on_recheck(CFRunLoopTimerRef timer, void *info) {
 static double curve(double ll) {                        // ll = ln(lux+1)
     return CURVE_BASE + CURVE_SLOPE * ll / M_LN10;
 }
-
-static double clamp(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 // CoreBrightness 自己的自动亮度开着就让路（30 秒内复用上次结果，不每次都发 XPC）
 static BOOL corebrightness_auto(void) {
@@ -269,14 +383,15 @@ static BOOL corebrightness_auto(void) {
     return cb_auto;
 }
 
+// 按滤波后的照度定目标并渐变过去。reseed 未清（唤醒/启动后还没有新读数）不调；唤醒后 WAKE_QUIET 内系统在恢复亮度，
+// 先不调（applied_log_lux 保持 -1），由下一笔读数或 quiet_until 的补查（on_recheck）再来，那时第一次调整用快速渐变
 static void apply_auto(void) {
-    if (!auto_mode || paused || CGDisplayIsAsleep(display) || corebrightness_auto()) return;
-    if (applied_log_lux >= 0 && fabs(log_lux - applied_log_lux) <= log1p(HYSTERESIS)) return;
-    double target = clamp(curve(log_lux) + offset, floor_slider, 1.0);
+    if (!auto_mode || display_off() || reseed || corebrightness_auto()) return;
+    BOOL first = applied_log_lux < 0;
+    if (!first && fabs(log_lux - applied_log_lux) <= log1p(HYSTERESIS)) return;
+    if (now() < quiet_until) return;
     applied_log_lux = log_lux;
-    float cur = 0;
-    if (ds_get(display, &cur) == 0 && fabs(cur - target) < 0.005) return;
-    set_slider(target);
+    ramp_to_target(clamp(curve(log_lux) + offset, floor_slider, 1.0), first);
 }
 
 static void on_als(void *target, void *refcon, void *service, EventRef event) {
@@ -340,6 +455,7 @@ static void schedule_als(BOOL on) {
 static void pause_all(BOOL pause) {
     paused = pause;
     schedule_als(!pause);
+    if (pause) stop_ramp();
     if (!pause) {                                       // 唤醒：等系统把亮度恢复完再查下限
         reseed = YES;
         dim_deferred = NO;
@@ -412,6 +528,11 @@ int main(int argc, char **argv) {
             cb_client = cls ? [[cls alloc] init] : nil;
             auto_mode = open_als();
             if (!auto_mode) os_log(logger, "没有环境光传感器，只做亮度下限");
+        }
+        if (auto_mode) {                                // 渐变定时器：重复间隔 RAMP_STEP，不渐变时停在远期
+            ramp_timer = CFRunLoopTimerCreate(NULL, now() + 1e9, RAMP_STEP, 0, 0, on_ramp_tick, NULL);
+            CFRunLoopTimerSetTolerance(ramp_timer, 0.005);
+            CFRunLoopAddTimer(CFRunLoopGetMain(), ramp_timer, kCFRunLoopCommonModes);
         }
 
         enforce_floor();

@@ -1,7 +1,8 @@
 // 启动按钮：登录后在菜单栏放一个键盘图标（NSStatusItem），桌面上再常驻一个浮动圆按钮，两个都能显示/收起键盘。
 // 浮动圆按钮：半透明、可拖动（移动超过 OSK_SLOP 才算拖，否则算点按）、松手吸到最近的屏幕边、位置记在偏好里，
 // 换屏幕/转屏后按记下的"哪条边 + 沿边比例"直接放回可见区内（转屏时在黑场下完成，不做位移动画）。
-// 键盘显示期间按钮留在键盘上方的可见区里（同一条边、同一比例），键盘弹出/收起时跟着平移，不挡键。
+// 键盘显示期间按钮留在键盘上方的可见区里（右下角的数字键盘则是它旁边，同一条边、同一比例），键盘弹出/收起时
+// 跟着平移，不挡键。
 // 菜单栏按钮看不见时（建不出来、登录窗口、锁屏）浮动按钮是唯一入口。auto 模式下按通知判断菜单栏是否可见
 // （状态栏窗口遮挡状态变化、切空间、切 App、屏幕参数变化），不轮询；转屏中和刚转完、屏幕参数刚变时先不判断，
 // 免得重配置途中的遮挡变化让按钮闪现。
@@ -327,12 +328,21 @@ static OSKLauncherMode modeFromDefaults(void) {
     return screen.visibleFrame;
 }
 
-// 按钮能停的区域：屏幕可见区；键盘显示（且按钮留着）时去掉键盘占的部分——优先键盘上方，上方放不下
-// （键盘被拖得很高）就用下方，都放不下才和键盘重叠
+// 按钮能停的区域：屏幕可见区；键盘显示（且按钮留着）时去掉键盘占的部分。不铺满屏宽的键盘（锁屏、登录窗口
+// 右下角的数字键盘）用它旁边整屏高的一条（取宽的一边）：按钮在底边时仍贴底边，不会被抬到屏幕中部、靠近居中的
+// 密码框。整屏宽的键盘优先用上方，上方放不下（键盘被拖得很高）就用下方，都放不下才和键盘重叠
 - (NSRect)usableFrame {
     NSRect vf = [self visibleFrame], kb = _keyboardFrame;  // 收起时主程序已设成 NSZeroRect
     if (NSIsEmptyRect(vf) || NSIsEmptyRect(kb) || !NSIntersectsRect(vf, kb)) return vf;
     CGFloat need = BUTTON_SIZE + 2 * BUTTON_MARGIN;
+    if (NSWidth(kb) < NSWidth(vf)) {
+        NSRect left = vf, right = vf;
+        left.size.width = MAX(0, NSMinX(kb) - NSMinX(vf));
+        right.origin.x = MIN(NSMaxX(vf), NSMaxX(kb));
+        right.size.width = NSMaxX(vf) - NSMinX(right);
+        NSRect side = NSWidth(left) >= NSWidth(right) ? left : right;
+        if (NSWidth(side) >= need) return side;
+    }
     NSRect above = vf;
     above.origin.y = MAX(NSMinY(vf), NSMaxY(kb));
     above.size.height = NSMaxY(vf) - NSMinY(above);

@@ -33,8 +33,10 @@ PORTS = {
         "dsc_patches": ["patches.device.t7001.macos12.impl.rootfs.metal_compiler",
                         "patches.device.t7001.macos12.impl.rootfs.native_rotation",
                         "patches.device.t7001.macos12.impl.rootfs.nanozone",
-                        # OpenGL 走 GPU：libGFXShared 读不到 IOGLBundleName 时用 AppleMetalOpenGLRenderer（跳板占全零区，排在 lse_tramp 前）
-                        "patches.device.t7001.macos12.impl.rootfs.gl_renderer",
+                        # OpenGL 走 GPU（gl_renderer）默认不打：上机实测 GL-on-Metal 在 Photo Booth 拍照、QuickTime 录像时
+                        # 卡死 GPU 固件（firmware-detected lockup → 进程被内核拉黑终止）。不打时 OpenGL 用软件渲染，慢但稳定。
+                        # 要试 GPU 渲染时把下面这行取消注释再构建
+                        # "patches.device.t7001.macos12.impl.rootfs.gl_renderer",
                         # 放最后：在其他补丁打完的缓存上找 LSE/CAS/FP16 指令并换成原生跳板
                         "patches.device.t7001.macos12.impl.rootfs.lse_tramp"],
         "bases": {"dt": "dt.base", "kc": "kc.j81_clean"},

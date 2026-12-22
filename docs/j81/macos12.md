@@ -23,7 +23,7 @@ iPad Air 2（J81 / A8X）上的 macOS 12.6（21G115），系统装在独立的 `
 | 睡眠与唤醒 | 睡眠后按电源键从内存唤醒，已实测 1 分钟与 5 分钟两轮 |
 | 电池 | 健康状态与最大容量正常显示；充电提示音可用 |
 | Apple ID | 可登录，两步验证页面是 WebKit，需要网络通畅（网络差时会卡到 30 秒超时） |
-| 屏幕键盘 | `refract-osk`：仿 iPad 布局，系统输入法（如拼音）可用；登录窗口、设置助理常驻显示，锁屏时显示在锁屏界面上方；桌面上由菜单栏的键盘按钮和常驻的可拖动浮动圆按钮开关（键盘弹出时圆按钮让到键盘上方；`defaults write com.refract.osk LauncherMode auto` 恢复成"菜单栏用不了时才出圆按钮"，`ButtonWhileKeyboardShown -bool NO` 让圆按钮在键盘弹出时收起），登录时恢复上次的开关状态；默认让菜单栏常显（全屏 App 里也显示） |
+| 屏幕键盘 | `refract-osk`：仿 iPad 布局，字母区上方有一行常驻的数字键 1–0（照 12.9 寸 iPad Pro，各层都有，按上档再点数字打 `!@#` 等符号），系统输入法（如拼音）可用；设置助理期间常驻显示；登录窗口和锁屏时自动弹出右下角的数字键盘（1–9、全键盘/0/⌫，右列收起和换行；264×264 点，不挡居中的密码框），点“全键盘”换成完整键盘，完整键盘的收起键回到数字键盘，数字键盘的收起键或浮动圆按钮才收起，解锁后回到锁屏前桌面键盘的开关状态；桌面上由菜单栏的键盘按钮和常驻的可拖动浮动圆按钮开关（键盘弹出时圆按钮让到键盘上方；`defaults write com.refract.osk LauncherMode auto` 恢复成"菜单栏用不了时才出圆按钮"，`ButtonWhileKeyboardShown -bool NO` 让圆按钮在键盘弹出时收起），登录时恢复上次的开关状态；默认让菜单栏常显（全屏 App 里也显示） |
 | 磁盘 | "关于本机 → 储存空间"显示内置磁盘图标 |
 | JIT | WebKit 的 JIT 可用，PAC 指令由内核陷入模拟 |
 | iPad 激活栈 | iPadOS 的 `mobileactivationd` 与 `fairplayd.A2` 改名并列装在系统卷，向 Albert 完成真激活，状态 `Activated`（见"iPad 激活栈"） |
@@ -43,6 +43,7 @@ iPad Air 2（J81 / A8X）上的 macOS 12.6（21G115），系统装在独立的 `
 - **录入**：`TouchID.prefPane` 带一条弱依赖 `bkenrollfix.dylib`。面板要发 CredentialSet（A8X 的 sepOS 回 0x101）时，dylib 取面板里的登录明文，在 GUI 会话里 spawn `refract-bktok`；bktok 用 AppleKeyStore selector 0x26 对会话包 -3（`kc.aks_session` 解析成登录用户的包）算出 AuthToken，面板改用 `authtoken` 录入。`biometrickitd`（`biometrickit.py`）把 catacomb 改走 SU 命令、录入命令的设备组清零，模板存在 root 的 `Library/Catacomb`，只可靠支持 uid 501。录入不依赖设备包口令。
 - **解锁**：锁屏/登录窗口经 LocalAuthentication（coreauthd）问 biometrickitd，后者读 SEP 的 SKS 状态（Mesa 命令 39）。位 3（0x8）是解锁令牌，`biometrickit.py` 只补位 9（0x200），其余如实上报；令牌在且没有锁定位时才去匹配。匹配成功后 loginwindow 走 PAM，pam_aks 要求用户钥匙包是解开的，`touchid_unlock.py` 让锁屏不锁用户包（A8X 的 sepOS 解不开 macOS 的用户包）。
 - **为什么要设备包口令**：A8X 的 iOS sepOS 只在设备钥匙包（systembag，AKS handle 0）有口令、并用口令解开过时才发解锁令牌，否则匹配报 FingerOnTokenExpired。`refract-kbtoken`（LaunchDaemon `com.refract.kbtoken`）在 biometrickitd 起来后给设备包设随机口令；令牌每用一次就没了，看门狗"锁上设备包再用口令解开"重发（不改口令），不行才清口令重设（改口令，每次开机限 64 轮）。
+- **先录指纹，后发令牌**：SEP 至少录过一个指纹才发解锁令牌（上机实测：首次开机还在设置助理、没录指纹时，旧版连试 60 轮全部落空，用掉 60 次预算后退出；录好指纹再重启任务立即成功）。现在 kbtoken 设口令前先用 `bioutil -c -s` 数已录入的指纹：一个都没有就常驻等待（设备包保持无口令、不扣预算，每分钟数一次），录入后马上设；数不出来时照常试。每批最多 6 轮，落空后清回无口令继续等，指纹数增加或解锁/登录通知时再试一批（两批之间至少隔 5 分钟，逐次翻倍到 1 小时）；首次设口令最多用到预算只剩 16 次，余下留给看门狗。所以首次开机后只要在"系统偏好设置 → 触控 ID"里录好指纹，不用手动重启任务。看门狗补发失败后若发现指纹已被删光，也会先停下等录入。`--status` 会显示已录入的指纹数和本次开机剩余的改口令次数。
 - **锁定**：连续输错后 SEP 置锁定位（0x02/0x04/0x10/0x40/0x100），loginwindow 提示输入密码。密码解锁后 `refract-osk` 发 `com.refract.unlocked`，kbtoken 再做一次"锁上再解开"复位。这个通知谁都能发：IOConsoleUsers 明确显示锁着/未登录时不复位，两次复位至少隔 60 秒（逐次翻倍，上限 1 小时）。21G115 的会话字典里没有 `CGSSessionScreenIsLocked`，所以这层防护主要靠限速。
 
 ### 风险与默认值
@@ -187,7 +188,8 @@ notifyutil -w com.refract.winbuttons      # 拖动窗口时持续打印；松手
 
 分层仿 Mac 的 H13：DAL 插件 `AppleH6CameraInterface.plugin`（`camera_plugin.c`，跑在用摄像头的 App 里）经 XPC 找守护进程 `appleh6camerad`（`appleh6camerad.m`，借用服务名 `com.apple.appleh13camerad`），守护进程加载 iOS 15 的 `H6ISP.mediacapture`，帧以 IOSurface 发给插件。实现与构建见 `impl/rootfs/camera.py`。
 
-- **方向**：后置传感器与前置差 180°。守护进程读 `refract-rotate` 发布的 `com.refract.display-rotation`（低 16 位是 DT 风格角度 `(360-R)%360`，与触摸插件同一换算；代理还没发布时读 DT `/chosen display-rotation`），只认两个横屏：R=90（Home 键在左，开机默认）时只转后置，R=270（Home 键在右）时只转前置；竖屏（`AllowPortrait`）沿用上一个横屏的判断，不做 90° 旋转。转屏后下一帧就按新方向出。画面不做镜像：Photo Booth、FaceTime 的预览镜像由 App 自己做，录下来的文件保持不镜像。上机发现两颗方向整体反了时：`sudo defaults write /Library/Preferences/com.refract.camera RotationInvert -bool YES`，下次从停止状态开流时生效。
+- **OpenGL 默认软件渲染**：`gl_renderer`（OpenGL 借 Metal 走 GPU）在 j81 上默认不打。上机实测 Photo Booth 拍照、QuickTime 录像时 GPU 固件报 firmware-detected lockup，进程被内核拉黑终止；软件渲染慢一些但不崩。要试 GPU 渲染，在 `ports/j81.py` 的 `dsc_patches` 里取消注释再构建。
+- **方向**：后置传感器与前置差 180°。守护进程读 `refract-rotate` 发布的 `com.refract.display-rotation`（低 16 位是 DT 风格角度 `(360-R)%360`，与触摸插件同一换算；代理还没发布时读 DT `/chosen display-rotation`），只认两个横屏：R=90（Home 键在左，开机默认）时只转后置，R=270（Home 键在右）时只转前置；竖屏（`AllowPortrait`）沿用上一个横屏的判断，不做 90° 旋转。转屏后下一帧就按新方向出。画面不做镜像：Photo Booth、FaceTime 的预览镜像由 App 自己做，录下来的文件保持不镜像。所以后置的预览在这些 App 里也是左右反的（Mac 的 App 都当摄像头朝着用户）；存下来的文件是否镜像看 App（Photo Booth 有"编辑 → 自动翻转新项目"），插件和守护进程送出的帧本身不镜像。插件给前置报 `kCMIODevicePropertyLocationBuiltInDisplay`，后置报 `…ExternalDevice`；CMIO 没有"后置"这个位置，改不了 App 的预览镜像。上机发现两颗方向整体反了时：`sudo defaults write /Library/Preferences/com.refract.camera RotationInvert -bool YES`，下次从停止状态开流时生效。
 - **默认格式**：插件默认选不超过 1920×1080 的最大格式（同尺寸优先最高帧率不低于 30 里最低的那档），更大的格式仍可在 App 里选。要转 180° 的那颗每帧都在 CPU 上转（vImage），格式越大越费电。
 - **两颗不能同时开**（A8X 的 ISP 限制）：后开的优先。被停的那颗的 App 画面冻住（插件收到 `paused`），后开的那颗没人用了，守护进程按被停那颗最后一次的格式和帧率重新开流（`resumed`），冻住的画面自动恢复；恢复失败时插件把流标成停止（`stopped`）。
 - **多个 App 同时用同一颗**：格式由先开的 App 定。另一个 App 要求不同格式时，开流返回 `kCMIODevicePermissionsError`（`!hog`），不会在别人录像时改分辨率；格式相同则共享画面。帧率是整颗摄像头共用的，最后一次设置生效（按格式自身的范围夹取，上限 120）。
@@ -215,6 +217,7 @@ iPadOS 用功放回采的电压/电流做扬声器保护（调音 EQ、限幅、
 
 - **Home 键**：只在桌面上起作用，条件是已登录、没锁屏、没开屏保、设置助理已完成、屏幕亮着。单击显示桌面，再按一次恢复窗口；松开后要等 0.3 秒确认不是双击才动作。双击打开调度中心。按住 0.6 秒打开启动台，到时间就动作，不用松手。在登录窗口、锁屏界面、设置助理里，或者屏幕熄灭时，按 Home 只会唤醒屏幕，和以前一样。
 - **电源键**：短按（松手时不到 1 秒）先锁屏再睡眠。在登录窗口、锁屏界面和设置助理里短按会直接睡眠。按住 2 秒弹出"重新启动/睡眠/关机"对话框，从不直接关机。按住 1–2 秒之间松手不做任何事。屏幕熄灭或系统睡眠时按电源键只唤醒；唤醒后 1.5 秒内的按键也不算。macOS 自己对这一下有反应时（已经开始睡眠），代理不再重复。Home 和电源键一起按时两个都不处理。
+- **截屏**：在桌面上同时按 Home 键和电源键，和 iPad 一样截屏。实现方式是发 ⌘⇧3，截图存到桌面，有快门声和缩略图；两个键各自的单击动作不会执行。偏好 `com.refract.homebutton ComboScreenshot`（默认 YES）。
 - **关机或重新启动后**，必须从 Mac 重新连线引导一次才能回到 macOS（iPad 单独开机进的是 iPadOS）。睡眠依赖 NVRAM 一条的修复（`hk_nvram_perm` 防止 common 分区被写满，否则睡眠时 `capturing sleep ART` panic）。
 - 授权：二进制在信任缓存里，签名带 `com.apple.private.hid.client.event-monitor`，以及 `com.apple.private.tcc.allow` = 输入监控（ListenEvent）、PostEvent（后备快捷键用）、AppleEvents（给 loginwindow 发关机对话框和睡眠），不会弹窗。
 - 偏好每次按下时读取，改完立即生效。写入方式：`defaults write <域> <键> <值>`；全局设置用 `sudo defaults write /Library/Preferences/<域> …`。时长要用 `-float` 写入，无效值按默认值处理并记日志：
@@ -256,7 +259,7 @@ launchctl print gui/$UID/com.refract.homed | grep -E 'state|pid'
 - 手动亮度：滑块经 CoreBrightness → SkyLight → IOMobileFramebuffer 写背光（`dt.backlight_force_control`）。设备树 `/backlight` 的 Lmin/Lmid/Lmax 为 4/140/400 nits。
 - 亮度下限（`rootfs.autobrightness`，默认开，端口配置 `brightness_floor`）：Mac 上滑块拉到 0 背光会关掉，iPad 没有亮度键，黑屏后找不回滑块。LaunchAgent `com.refract.autobrightness`（`refract-autobrightnessd`）监听亮度变化通知，低于下限（约 4 nits，与面板 DT 的最低亮度一致：有线性亮度接口时按 `FloorNits / LmaxProduct`；没有时滑块 0.05）就拉回。代理自己刚设过亮度时也照样检查（两次拉回至少隔 0.2 秒，忽略窗口结束时再补查一次）；系统睡眠、显示器睡眠时不拉，唤醒后等 2 秒（系统恢复亮度）再补查；用户 10 秒没有任何输入时判定为系统在睡眠前变暗，不拉，等用户重新操作、再过 1 秒仍低于下限才拉回。可调：`sudo defaults write /Library/Preferences/com.refract.autobrightness FloorNits -float 4`（或 `FloorSlider`），然后 `launchctl kickstart -k gui/501/com.refract.autobrightness`。
 - 自动亮度：上机日志里 WindowServer 的 `commitBrightness` 带 `ambient`/`filtered ambient` 读数，system_profiler 显示"Automatically Adjust Brightness: Yes"，CoreBrightness 自己的自动亮度可能已经在工作，**未确认**（要看环境光变化时 ambient 是否跟着变）。核对：`log stream --predicate 'process == "WindowServer" AND eventMessage CONTAINS "commitBrightness"'`，遮住/照亮屏幕上方的传感器。
-- 后备的自动亮度（默认关，端口配置 `"auto_brightness": True` 或 `defaults write … Auto -bool YES`）：同一个代理按环境光（HID 0xff00/4，1 秒一笔，事件驱动）调滑块；对数照度上指数平滑（变亮 3 秒、变暗 5 秒）、±15% 迟滞，曲线 `0.15 + 0.25·log10(lux+1)` 加用户偏移（拖滑块时自动记下：只记 2 秒内有过输入、且不是代理自己设的、不是唤醒或变暗后系统恢复的变化），夹在 [下限, 1]；系统或显示器睡眠时不收环境光事件，唤醒后重新取样。CoreBrightness 的自动亮度开着时它让路；没有环境光传感器时只做下限。日志：`log show --predicate 'subsystem == "com.refract.autobrightness"'`。
+- 后备的自动亮度（默认关，端口配置 `"auto_brightness": True` 或 `defaults write … Auto -bool YES`）：同一个代理按环境光（HID 0xff00/4，1 秒一笔，事件驱动）调滑块；对数照度上指数平滑（变亮、变暗都是 10 秒）、±15% 迟滞，曲线 `0.15 + 0.25·log10(lux+1)` 加用户偏移（拖滑块时自动记下：只记 2 秒内有过输入、且不是代理自己设的、不是唤醒或变暗后系统恢复的变化），夹在 [下限, 1]。新目标不直接跳过去，而是约 30 Hz 渐变：缓入缓出，时长按距离 1.5～3 秒；渐变途中来了新目标就从当前值、带着当前速度改道，不回旧起点；渐变的每一步都算代理自己设的，不会被学成偏移；渐变途中拖滑块（读数离开代理最近写下的值）立刻停下，以用户的值为准并记下偏移；要拉回下限、熄屏、睡眠、CoreBrightness 自动亮度打开时也停。系统或显示器睡眠时不收环境光事件，唤醒后重新取样，等 2 秒（系统恢复亮度）后用 0.8 秒的快速渐变做第一次调整。CoreBrightness 的自动亮度开着时它让路；没有环境光传感器时只做下限。日志：`log show --predicate 'subsystem == "com.refract.autobrightness"'`。
 - 夜览（Night Shift）：未验证。CoreBrightness 的 `CBBlueLightClient` 要求显示器支持，系统偏好设置"显示器"里有没有"夜览"标签页就是结论。
 
 ## 精简后台服务与外观默认值

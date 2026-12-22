@@ -1,4 +1,6 @@
-// 键盘视图：照 9.7 寸 iPad 的英文键盘排（4 行 + 顶上一条 macOS 快捷栏：esc、tab、⌃⌥⌘、方向键）。
+// 键盘视图：照 9.7 寸 iPad 的英文键盘排 4 行，上面加一行常驻的数字键 1–0（照 12.9 寸 iPad Pro，字母、123、#+=
+// 三层都有），最顶上一条 macOS 快捷栏：esc、tab、⌃⌥⌘、方向键。
+// 另有一个数字键盘模式（pad，锁屏和登录窗口输密码用）：右下角一块 4 × 4 格的小面板，见下面的 PAD。
 //
 // 渲染：本视图是 layer-hosting（图层树由我们管，AppKit 不调 drawRect）。每个键一个键帽图层（纯色 + 圆角 +
 // 指定 shadowPath 的 1 点阴影，没有 backing store，也不走离屏渲染），里面一个字形图层，contents 是预渲染好、
@@ -23,11 +25,12 @@ typedef NS_ENUM(uint8_t, KeyAction) {
     KA_MOD,         // 顶栏的 ⌃⌥⌘：一次性，作用于下一个键
     KA_LAYER,       // 切到 arg 层
     KA_GLOBE,       // 切换输入法
-    KA_DISMISS,     // 收起键盘；按住拖动可上下移动键盘
+    KA_DISMISS,     // 收起键盘；按住拖动可上下移动键盘（数字键盘上只收起，不拖）
+    KA_FULL,        // 数字键盘的"全键盘"：换成完整键盘
     KA_FLEX,        // 顶栏中间的空位，不是键
 };
 enum { F_SH = 1, F_ALTSH = 2, F_FUNC = 4, F_BAR = 8, F_REPEAT = 16 };
-enum { LAYER_ABC, LAYER_123, LAYER_SYM, LAYER_COUNT };
+enum { LAYER_ABC, LAYER_123, LAYER_SYM, LAYER_PAD, LAYER_COUNT };    // LAYER_PAD 只在数字键盘模式用
 enum { MOD_CTRL = 1, MOD_OPT = 2, MOD_CMD = 4 };
 
 typedef struct {
@@ -52,11 +55,22 @@ typedef struct {
 #define GLOBE {NULL, NULL, "Next Input Source", 0, 0, KA_GLOBE, 0, F_FUNC, IC(OSKIconGlobe), 1}
 #define SPACE {NULL, NULL, "Space", kVK_Space, 0, KA_SPACE, 0, 0, 0, 6}
 #define DISMISS {NULL, NULL, "Hide Keyboard", 0, 0, KA_DISMISS, 0, F_FUNC, IC(OSKIconDismiss), 1.5f}
-#define W7 (9.0f / 7)           // 123、#+= 层第三行 7 个键分 9 个单位
+#define W7 (9.0f / 7)           // 123、#+= 层倒数第二行 7 个键分 9 个单位
+#define W10 (11.5f / 10)        // 数字行 10 个键铺满整行
 #define COMBO(l, n, k, sh, w) {l, NULL, n, kVK_ANSI_##k, 0, KA_COMBO, MOD_CMD, (sh), 0, w}
+// 字母层的数字键：键面上方小字是上档符号（12.9 寸 iPad Pro 的样子），上档时发 ⇧数字，由系统按布局出 !@#…
+#define DIGIT(l, a, k) {l, a, NULL, kVK_ANSI_##k, kVK_ANSI_##k, KA_CHAR, 0, F_ALTSH, 0, W10}
 
-// 每行 11.5 个单位：字母行 10 键 + 删除 1.5；第二行左缩半键 + 9 键 + 换行 2；第三行 ⇧1 + 9 + ⇧1.5；
-// 底行 1.5 + 1 + 空格 6 + 1.5 + 1.5
+// 数字行：字母层带上档符号；123、#+= 层没有上档键，只标数字。发的都是数字键的键码（kVK_ANSI_1…0）
+static const KeyDef DIGITS[] = {DIGIT("1", "!", 1), DIGIT("2", "@", 2), DIGIT("3", "#", 3), DIGIT("4", "$", 4),
+                                DIGIT("5", "%", 5), DIGIT("6", "^", 6), DIGIT("7", "&", 7), DIGIT("8", "*", 8),
+                                DIGIT("9", "(", 9), DIGIT("0", ")", 0)};
+static const KeyDef DIGITS_PLAIN[] = {CHW("1", 1, W10), CHW("2", 2, W10), CHW("3", 3, W10), CHW("4", 4, W10),
+                                      CHW("5", 5, W10), CHW("6", 6, W10), CHW("7", 7, W10), CHW("8", 8, W10),
+                                      CHW("9", 9, W10), CHW("0", 0, W10)};
+
+// 每行 11.5 个单位：数字行 10 键各 1.15；字母行 10 键 + 删除 1.5；第二行左缩半键 + 9 键 + 换行 2；
+// 第三行 ⇧1 + 9 + ⇧1.5；底行 1.5 + 1 + 空格 6 + 1.5 + 1.5
 static const KeyDef ABC1[] = {LT("q", Q), LT("w", W), LT("e", E), LT("r", R), LT("t", T), LT("y", Y), LT("u", U),
                               LT("i", I), LT("o", O), LT("p", P), DELETE};
 static const KeyDef ABC2[] = {LT("a", A), LT("s", S), LT("d", D), LT("f", F), LT("g", G), LT("h", H), LT("j", J),
@@ -69,8 +83,11 @@ static const KeyDef ABC3[] = {SHIFT(1), LT("z", Z), LT("x", X), LT("c", C), LT("
 static const KeyDef ABC4[] = {LAYER(".?123", "Numbers and Symbols", LAYER_123, 1.5f), GLOBE, SPACE,
                               LAYER(".?123", "Numbers and Symbols", LAYER_123, 1.5f), DISMISS};
 
-static const KeyDef NUM1[] = {CH("1", 1), CH("2", 2), CH("3", 3), CH("4", 4), CH("5", 5), CH("6", 6), CH("7", 7),
-                              CH("8", 8), CH("9", 9), CH("0", 0), DELETE};
+// 123 层：数字已经在常驻数字行里，原来的数字那一行换成 #+= 层的第一行（括号和 # % ^ * + =），
+// 这样 123 一层就有 25 个常用符号，只有 _ \ | ~ < > ` 还要再切到 #+=；#+= 层的排法不变
+static const KeyDef NUM1[] = {CH("[", LeftBracket), CH("]", RightBracket), CHS("{", LeftBracket),
+                              CHS("}", RightBracket), CHS("#", 3), CHS("%", 5), CHS("^", 6), CHS("*", 8),
+                              CHS("+", Equal), CH("=", Equal), DELETE};
 static const KeyDef NUM2[] = {CH("-", Minus), CH("/", Slash), CHS(":", Semicolon), CH(";", Semicolon), CHS("(", 9),
                               CHS(")", 0), CHS("$", 4), CHS("&", 7), CHS("@", 2), RETURN};
 static const KeyDef NUM3[] = {LAYER("#+=", "More Symbols", LAYER_SYM, 1), COMBO("undo", "Undo", Z, 0, W7),
@@ -80,7 +97,7 @@ static const KeyDef NUM4[] = {LAYER("ABC", "Letters", LAYER_ABC, 1.5f), GLOBE, S
                               LAYER("ABC", "Letters", LAYER_ABC, 1.5f), DISMISS};
 
 // #+= 层只放美式键盘打得出的 ASCII 符号（iPad 这里的 € £ ¥ • 没有键码，用 Unicode 串发又会被输入法当成按键），
-// 和 123 层合起来正好覆盖全部 32 个 ASCII 符号
+// 和 123 层合起来正好覆盖全部 32 个 ASCII 符号（第一行与 123 层第一行相同）
 static const KeyDef SYM1[] = {CH("[", LeftBracket), CH("]", RightBracket), CHS("{", LeftBracket),
                               CHS("}", RightBracket), CHS("#", 3), CHS("%", 5), CHS("^", 6), CHS("*", 8),
                               CHS("+", Equal), CH("=", Equal), DELETE};
@@ -108,15 +125,36 @@ typedef struct {
 } RowDef;
 #define N(a) (int)(sizeof(a) / sizeof(*(a)))
 #define ROW(a, lead) {a, N(a), lead}
-static const RowDef LAYOUT[LAYER_COUNT][4] = {
-    {ROW(ABC1, 0), ROW(ABC2, 0.5f), ROW(ABC3, 0), ROW(ABC4, 0)},
-    {ROW(NUM1, 0), ROW(NUM2, 0.5f), ROW(NUM3, 0), ROW(NUM4, 0)},
-    {ROW(SYM1, 0), ROW(SYM2, 0.5f), ROW(SYM3, 0), ROW(NUM4, 0)},
+#define KEY_ROWS 5          // 每层的键行数（数字行 + 4 行），顶栏另算
+static const RowDef LAYOUT[LAYER_PAD][KEY_ROWS] = {
+    {ROW(DIGITS, 0), ROW(ABC1, 0), ROW(ABC2, 0.5f), ROW(ABC3, 0), ROW(ABC4, 0)},
+    {ROW(DIGITS_PLAIN, 0), ROW(NUM1, 0), ROW(NUM2, 0.5f), ROW(NUM3, 0), ROW(NUM4, 0)},
+    {ROW(DIGITS_PLAIN, 0), ROW(SYM1, 0), ROW(SYM2, 0.5f), ROW(SYM3, 0), ROW(NUM4, 0)},
 };
 static const RowDef BAR_ROW = ROW(BAR, 0);
 
+// 数字键盘：照 iPad 的密码键盘排 1 2 3 / 4 5 6 / 7 8 9 / 全键盘 0 ⌫，右边加一列：收起，下面是占三行的换行
+// （Mac 的密码框要按换行才提交）。按格子摆，不按单位宽度：KeyDef 的 w 不用
+typedef struct {
+    KeyDef def;
+    uint8_t col, row, rows;     // 所在列、行（左上角起），竖着占几行
+} PadKey;
+#define FULLKB {"ABC", NULL, "Full Keyboard", 0, 0, KA_FULL, 0, F_FUNC, 0, 1}
+static const PadKey PAD[] = {
+    {CH("1", 1), 0, 0, 1}, {CH("2", 2), 1, 0, 1}, {CH("3", 3), 2, 0, 1}, {DISMISS, 3, 0, 1},
+    {CH("4", 4), 0, 1, 1}, {CH("5", 5), 1, 1, 1}, {CH("6", 6), 2, 1, 1}, {RETURN, 3, 1, 3},
+    {CH("7", 7), 0, 2, 1}, {CH("8", 8), 1, 2, 1}, {CH("9", 9), 2, 2, 1},
+    {FULLKB, 0, 3, 1},     {CH("0", 0), 1, 3, 1}, {DELETE, 2, 3, 1},
+};
+#define PAD_COLS 4
+#define PAD_ROWS 4
+#define PAD_PITCH 64        // 每格（含键缝）64 点：键 56 × 56，面板 264 × 264
+
 #define UNITS 11.5          // 每行的单位数（字母键宽 1 单位）
-#define SCREEN_SHARE 0.40   // 键盘最多占屏幕高度的比例
+// 键盘最多占屏幕高度的比例。加数字行后从 0.40 提到 0.44：仍用 0.40 的话 1024×768 横屏键高只剩 39 点，
+// 低于 44 点的触控下限。现在横屏行距从 63 收到 57（键高 45），面板高 304 → 337，只长约半行；
+// 竖屏行距受宽度限制（unit × 0.84），不变，面板整整长一行（264 → 319）
+#define SCREEN_SHARE 0.44
 #define REPEAT_DELAY 0.45   // 按住多久开始连发（秒）
 #define REPEAT_MAX 30.0     // 一次按住最多连发多久（秒）：收不到松开事件时也会停下
 #define DOUBLE_TAP 0.35     // 两次点 shift 间隔小于它 = 大写锁定
@@ -142,9 +180,22 @@ static void setPitch(Metrics *m, CGFloat pitch) {
     m->pitch = MAX(36, floor(pitch));
     m->keyH = m->pitch - m->gap;
     m->radius = MIN(7, MAX(5, round(m->keyH * 0.095)));
-    m->height = m->top + m->barH + 4 * m->pitch + m->top;
+    m->height = m->top + m->barH + KEY_ROWS * m->pitch + m->top;
     m->fLetter = MIN(26, MAX(16, round(m->keyH * 0.40)));
     m->fFunc = MIN(18, MAX(13, round(m->keyH * 0.29)));
+}
+
+// 数字键盘：键缝 8、四周留边 4（同全键盘竖屏），尺寸固定，不随屏幕变
+static Metrics padMetrics(void) {
+    Metrics m = {0};
+    m.gap = 8;
+    m.side = m.top = m.gap / 2;
+    m.unit = PAD_PITCH;
+    setPitch(&m, PAD_PITCH);
+    m.height = 2 * m.top + PAD_ROWS * m.pitch;
+    m.fLetter = 26;     // 数字照 iPad 密码键盘放大
+    m.fFunc = 15;       // "全键盘"三个字、"return" 放进 56 点宽的键
+    return m;
 }
 
 static NSDictionary *noActions(void) {      // 图层属性一律立即生效，不要隐式动画
@@ -178,7 +229,7 @@ static BOOL sendsKey(const KeyDef *d) {
 @interface OSKKey : NSAccessibilityElement
 @property (nonatomic) const KeyDef *def;
 @property (nonatomic) CGRect cell;          // 命中区（左上角原点，含键缝）
-@property (nonatomic) int row;              // 0–3；顶栏为 -1
+@property (nonatomic) int row;              // 0（数字行）到 KEY_ROWS - 1；顶栏为 -1；数字键盘为所在行（左上格）
 @property (nonatomic, strong) CALayer *bg;
 @property (nonatomic, strong) CALayer *glyph;
 @property (nonatomic, weak) OSKKeyboardView *board;
@@ -230,8 +281,25 @@ static BOOL sendsKey(const KeyDef *d) {
 
 + (CGFloat)heightForScreen:(NSRect)screen {
     Metrics m = baseMetrics(screen.size.width);
-    setPitch(&m, MIN(m.unit * 0.84, (screen.size.height * SCREEN_SHARE - m.barH - 2 * m.top) / 4));
+    setPitch(&m, MIN(m.unit * 0.84, (screen.size.height * SCREEN_SHARE - m.barH - 2 * m.top) / KEY_ROWS));
     return m.height;
+}
+
++ (NSSize)padSize {
+    Metrics m = padMetrics();
+    return NSMakeSize(2 * m.side + PAD_COLS * m.pitch, m.height);
+}
+
+- (void)setPad:(BOOL)pad {
+    if (pad == _pad) return;
+    [self cancelTouch];
+    _pad = pad;
+    _shift = _caps = NO;            // 上档等状态不能带进数字键盘（⇧数字会打出 !@#）
+    _mods = 0;
+    _layer = pad ? LAYER_PAD : LAYER_ABC;
+    _stamp++;
+    _dirty = YES;                   // 尺寸、排法都变了：下次 prepare 整个重建
+    _axChildren = nil;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -316,17 +384,25 @@ static BOOL sendsKey(const KeyDef *d) {
     [self cancelTouch];
     _dirty = NO;
     _built = size;
-    _m = baseMetrics(size.width);
-    setPitch(&_m, (size.height - _m.barH - 2 * _m.top) / 4);
+    if (_pad) {
+        _m = padMetrics();
+    } else {
+        _m = baseMetrics(size.width);
+        setPitch(&_m, (size.height - _m.barH - 2 * _m.top) / KEY_ROWS);
+    }
     for (int l = 0; l < LAYER_COUNT; l++) {
         [_containers[l] removeFromSuperlayer];
         _containers[l] = nil;
         _keys[l] = nil;
     }
     [_barLayer removeFromSuperlayer];
+    _barLayer = nil;
+    _bar = nil;
     _hairline.frame = CGRectMake(0, size.height - 1 / _scale, size.width, 1 / _scale);
-    _barLayer = [self newContainer];
-    _bar = [self buildRow:&BAR_ROW index:-1 y:_m.top height:_m.barH in:_barLayer];
+    if (!_pad) {                    // 数字键盘没有顶栏
+        _barLayer = [self newContainer];
+        _bar = [self buildRow:&BAR_ROW index:-1 y:_m.top height:_m.barH in:_barLayer];
+    }
     [self ensureLayer:_layer];
     _containers[_layer].hidden = NO;
     _axChildren = nil;
@@ -344,10 +420,19 @@ static BOOL sendsKey(const KeyDef *d) {
     if (_containers[l]) return;
     CALayer *c = [self newContainer];
     c.hidden = YES;
-    NSMutableArray *keys = [NSMutableArray arrayWithCapacity:44];
-    for (int r = 0; r < 4; r++)
-        [keys addObjectsFromArray:[self buildRow:&LAYOUT[l][r] index:r y:_m.top + _m.barH + r * _m.pitch
-                                          height:_m.pitch in:c]];
+    NSMutableArray *keys = [NSMutableArray arrayWithCapacity:56];
+    if (l == LAYER_PAD) {
+        for (int i = 0; i < N(PAD); i++) {
+            const PadKey *p = &PAD[i];
+            CGRect cell = CGRectMake(_m.side + p->col * _m.pitch, _m.top + p->row * _m.pitch, _m.pitch,
+                                     p->rows * _m.pitch);
+            [keys addObject:[self makeKey:&p->def cell:cell row:p->row in:c]];
+        }
+    } else {
+        for (int r = 0; r < KEY_ROWS; r++)
+            [keys addObjectsFromArray:[self buildRow:&LAYOUT[l][r] index:r y:_m.top + _m.barH + r * _m.pitch
+                                              height:_m.pitch in:c]];
+    }
     _containers[l] = c;
     _keys[l] = keys;
     _labelStamp[l] = _stamp;
@@ -407,7 +492,7 @@ static BOOL sendsKey(const KeyDef *d) {
     k.glyph = glyph;
     k.accessibilityRole = NSAccessibilityButtonRole;
     k.accessibilityLabel = OSKLocalized(str(d->name ?: d->label));
-    if (d->action == KA_DISMISS) k.accessibilityHelp = OSKLocalized(@"Drag to move the keyboard");
+    if (d->action == KA_DISMISS && !_pad) k.accessibilityHelp = OSKLocalized(@"Drag to move the keyboard");
     k.accessibilityParent = self;
     k.accessibilityFrameInParentSpace = NSRectFromCGRect(bg.frame);
     bg.backgroundColor = [self fillFor:k pressed:NO];
@@ -470,6 +555,10 @@ static BOOL sendsKey(const KeyDef *d) {
         return [self icon:_caps ? OSKIconCapsLock : _shift ? OSKIconShiftOn : OSKIconShift];
     case KA_SPACE:
         return _spaceHint ? [self text:_spaceHint alt:nil size:_m.fFunc secondary:YES] : nil;
+    case KA_FULL: {                 // 系统语言是中文时显示"全键盘"，其他语言显示 ABC
+        NSString *name = str(d->name), *shown = OSKLocalized(name);
+        return [self text:[shown isEqualToString:name] ? str(d->label) : shown alt:nil size:_m.fFunc secondary:NO];
+    }
     default:
         if (d->icon) return [self icon:(OSKIcon)(d->icon - 1)];
         return [self text:str(d->label) alt:nil size:_m.fFunc secondary:NO];
@@ -521,12 +610,13 @@ static BOOL sendsKey(const KeyDef *d) {
 // ---- 触摸（指针）事件 ----
 
 - (OSKKey *)keyAt:(CGPoint)p {      // p：左上角原点
+    if (_layer == LAYER_PAD) return [self padKeyAt:p];
     if (p.y < _m.top + _m.barH) {
         for (OSKKey *k in _bar)
             if (p.x >= CGRectGetMinX(k.cell) && p.x < CGRectGetMaxX(k.cell)) return k;
         return nil;                 // 顶栏中间的空位不算
     }
-    int row = MAX(0, MIN(3, (int)floor((p.y - _m.top - _m.barH) / _m.pitch)));
+    int row = MAX(0, MIN(KEY_ROWS - 1, (int)floor((p.y - _m.top - _m.barH) / _m.pitch)));
     OSKKey *best = nil;
     CGFloat bestDistance = CGFLOAT_MAX;
     for (OSKKey *k in _keys[_layer]) {      // 键缝、行首缩进、左右留边都算给最近的键，手指不会落空
@@ -534,6 +624,24 @@ static BOOL sendsKey(const KeyDef *d) {
         CGRect c = k.cell;
         CGFloat dist = p.x < CGRectGetMinX(c) ? CGRectGetMinX(c) - p.x
                      : p.x > CGRectGetMaxX(c) ? p.x - CGRectGetMaxX(c) : 0;
+        if (dist < bestDistance) {
+            best = k;
+            bestDistance = dist;
+            if (dist == 0) break;
+        }
+    }
+    return best;
+}
+
+// 数字键盘：换行键占三行，不能按行找；取离手指最近的键（键缝、四周留边都算给它，手指不会落空）
+- (OSKKey *)padKeyAt:(CGPoint)p {
+    OSKKey *best = nil;
+    CGFloat bestDistance = CGFLOAT_MAX;
+    for (OSKKey *k in _keys[LAYER_PAD]) {
+        CGRect c = k.cell;
+        CGFloat dx = MAX(0, MAX(CGRectGetMinX(c) - p.x, p.x - CGRectGetMaxX(c)));
+        CGFloat dy = MAX(0, MAX(CGRectGetMinY(c) - p.y, p.y - CGRectGetMaxY(c)));
+        CGFloat dist = hypot(dx, dy);
         if (dist < bestDistance) {
             best = k;
             bestDistance = dist;
@@ -567,7 +675,7 @@ static BOOL sendsKey(const KeyDef *d) {
         _held = k;
         _heldSince = NSProcessInfo.processInfo.systemUptime;
         [self armRepeat:REPEAT_DELAY];
-    } else if (k.def->action == KA_DISMISS) {
+    } else if (k.def->action == KA_DISMISS && !_pad) {     // 数字键盘的收起键只能点，不拖
         _dismissGesture = YES;
         _dragging = NO;
         _dragStart = OSKEventScreenLocation(e).y;   // 按下那一刻的位置；处理到这里时光标可能已经跟着手指走了
@@ -656,6 +764,7 @@ static BOOL sendsKey(const KeyDef *d) {
     case KA_LAYER: [self showLayer:d->arg]; break;
     case KA_GLOBE: [self nextInputSource]; break;
     case KA_DISMISS: [self highlight:k on:NO]; [self.delegate keyboardDismiss]; return;
+    case KA_FULL: [self highlight:k on:NO]; [self.delegate keyboardExpand]; return;    // 会切模式、重建键：先取消高亮
     default: break;
     }
     [self highlight:k on:NO];       // 按状态取色：上档、锁定、⌃⌥⌘ 选中后的样子
@@ -732,11 +841,12 @@ static BOOL sendsKey(const KeyDef *d) {
 
 - (void)reset {
     [self cancelTouch];
-    if (!_shift && !_caps && !_mods && _layer == LAYER_ABC) return;
+    int home = _pad ? LAYER_PAD : LAYER_ABC;
+    if (!_shift && !_caps && !_mods && _layer == home) return;
     _shift = _caps = NO;
     _mods = 0;
-    if (_containers[LAYER_ABC]) [self showLayer:LAYER_ABC];
-    else _layer = LAYER_ABC;
+    if (_containers[home]) [self showLayer:home];
+    else _layer = home;
     [self stateChanged];
     [self refillBar];
 }

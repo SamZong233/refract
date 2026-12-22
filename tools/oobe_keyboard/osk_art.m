@@ -239,7 +239,7 @@ OSKGlyph *OSKTextGlyph(NSString *text, NSString *alt, CGFloat fontSize, CGColorR
             CTLineDraw(main, ctx);
         });
     } else {
-        // 逗号、句号键：上面小字是上档字符（灰），下面是本字符
+        // 逗号、句号键和字母层的数字键：上面小字是上档字符（灰），下面是本字符
         NSFont *small = [NSFont systemFontOfSize:round(fontSize * 0.6)];
         CTLineRef top = makeLine(alt, small, altColor);
         CGFloat topWidth = ceil(CTLineGetTypographicBounds(top, NULL, NULL, NULL));

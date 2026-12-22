@@ -31,6 +31,7 @@
 typedef struct {
     char uid[64], name[64];
     int remote;                 // 守护进程那边的设备号（跳过无效设备后与本地下标不一定相同）
+    int back;                   // 后置（守护进程 list 回复的 back）：Location 报外接设备而不是屏幕上的摄像头
     int nfmts, active, running;
     double minfps[MAXFMT], maxfps[MAXFMT];
     double rate, minRate;       // 当前帧率与允许的最低帧率（暗光降帧下限）
@@ -316,6 +317,7 @@ static int loadDevices(void)
         Dev *v = &devs[n];
         memset(v, 0, sizeof *v);
         v->remote = (int)i;
+        v->back = xpc_dictionary_get_bool(e, "back");     // 旧守护进程没有这个键：false，按前置报
         strlcpy(v->uid, uid, sizeof(v->uid));
         strlcpy(v->name, name, sizeof(v->name));
         for (size_t j = 0; j < xpc_array_get_count(fa) && v->nfmts < MAXFMT; j++) {
@@ -585,7 +587,12 @@ static OSStatus ObjectGetPropertyData(CMIOHardwarePlugInRef self, CMIOObjectID o
         case kCMIODevicePropertyTransportType: u = 'bltn'; break;
         case kCMIODevicePropertyDeviceIsAlive: case kCMIODevicePropertyDeviceCanBeDefaultDevice: u = 1; break;
         case kCMIODevicePropertyDeviceIsRunning: case kCMIODevicePropertyDeviceIsRunningSomewhere: u = v->running; break;
-        case kCMIODevicePropertyLocation: u = kCMIODevicePropertyLocationBuiltInDisplay; break;
+        // 前置装在屏幕边框上：BuiltInDisplay（Mac 内建 FaceTime 摄像头也报这个）。后置不在屏幕上，报 ExternalDevice。
+        // 公开的 CMIO 属性里没有"后置"，AVCaptureDevice.position 最多从 Front 变成 Unspecified，不会是 Back；
+        // 预览镜像仍由 App 决定（Photo Booth 总是镜像预览），这里只保证不把后置谎报成屏幕上的摄像头
+        case kCMIODevicePropertyLocation:
+            u = v->back ? kCMIODevicePropertyLocationExternalDevice : kCMIODevicePropertyLocationBuiltInDisplay;
+            break;
         case kCMIOStreamPropertyDirection: u = 1; break;
         case kCMIOStreamPropertyStartingChannel: u = 1; break;
         default: break;

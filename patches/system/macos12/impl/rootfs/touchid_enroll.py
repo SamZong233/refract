@@ -14,7 +14,8 @@ GUI 会话里的进程(面板本身、它 spawn 的子进程)才算得出，全�
   2. refract-bktok：已签 keystore.auth-token 的小工具，stdin 读明文、stdout 出令牌；
      面板在 GUI 会话里 spawn 它，继承正确的 asid。
   3. refract-kbtoken + LaunchDaemon com.refract.kbtoken：开机后给设备钥匙包（systembag）设随机口令，之后常驻
-     看门狗：令牌用掉/丢了就"锁上设备包再用口令解开"重发（不改口令），不行才清口令重设（每次开机限次）；
+     看门狗。SEP 至少录过一个指纹才发解锁令牌：还没录指纹时（首次开机）kbtoken 不设口令、常驻等录入
+     （bioutil -c -s 每分钟数一次），录入后自动设，不用手动重启任务。看门狗：令牌用掉/丢了就"锁上设备包再用口令解开"重发（不改口令），不行才清口令重设（每次开机限次）；
      锁定在用户用密码解锁后复位（限速）。A8X 的 iOS sepOS 只有设备包有口令才发 Touch ID 解锁令牌，
      否则匹配时 SEP 报 FingerOnTokenExpired。口令明文在 /private/var/db/refract-kbtoken（0600 root）；
      改过的包会不会被原生代码存回磁盘没有上机证实。
@@ -81,7 +82,8 @@ KBTOKEN_DAEMON = ('<?xml version="1.0" encoding="UTF-8"?>\n'
                   '<plist version="1.0"><dict>'
                   '<key>Label</key><string>com.refract.kbtoken</string>'
                   '<key>ProgramArguments</key><array><string>/usr/libexec/refract-kbtoken</string></array>'
-                  # 放弃/未开启时 kbtoken exit 0：不再拉起（崩溃仍会重拉，改口令次数由 kbtoken 按开机累计限额）
+                  # 放弃/未开启时 kbtoken exit 0：不再拉起（崩溃仍会重拉，改口令次数由 kbtoken 按开机累计限额）；
+                  # 等指纹录入时 kbtoken 自己常驻，不靠这里重拉
                   '<key>RunAtLoad</key><true/>'
                   '<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>'
                   '<key>ThrottleInterval</key><integer>30</integer>'

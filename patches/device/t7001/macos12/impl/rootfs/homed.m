@@ -16,11 +16,13 @@
 //   短按（松开时按住不到 ShortMax 秒）= 锁屏并让系统睡眠（IOPMSleepSystem，失败时请 loginwindow 睡眠）；
 //   按住 LongPress 秒 = 弹出"重新启动/睡眠/关机"对话框（给 loginwindow 发 'rrst'），从不直接关机；
 //   两者之间松开：什么都不做。
-// 防重复：macOS 若自己也对电源键起了反应（收到将睡眠通知），短按就不再做；Home 与电源键同时按（组合键）两边都作废；
+// Home 与电源键同时按（组合键）= 截屏（只在桌面；发 ⌘⇧3），两边的单键动作都作废。
+// 防重复：macOS 若自己也对电源键起了反应（收到将睡眠通知），短按就不再做；
 //   唤醒后 WAKE_GUARD 秒内按下的、或动作执行前系统刚被唤醒的，一律不做（那一下是用来唤醒的）。
 // 偏好（CFPreferences，用户域优先；全局用 sudo defaults write /Library/Preferences/<域> …），每次按下时读取，改完立即生效：
 //   com.refract.homebutton：Enabled（默认 YES）、SingleAction（showdesktop）、DoubleAction（missioncontrol）、
-//     LongAction（launchpad）、DoubleWindow（0.3，0.15–1.0）、LongPress（0.6，0.3–3.0）、Debug（NO：每笔按键记日志）；
+//     LongAction（launchpad）、DoubleWindow（0.3，0.15–1.0）、LongPress（0.6，0.3–3.0）、Debug（NO：每笔按键记日志）、
+//     ComboScreenshot（YES：Home+电源截屏）；
 //     动作可选 showdesktop、missioncontrol、appwindows（当前应用的窗口）、launchpad、none。
 //   com.refract.powerbutton：Enabled（YES）、ShortAction（sleep，可选 sleep、lock、none）、LongAction（dialog，可选
 //     dialog、none）、LongPress（2.0，1.0–10.0）、ShortMax（1.0，0.2–LongPress）。
@@ -485,10 +487,18 @@ static void on_button(int b, BOOL down, double ts) {
     if (down) {
         if (p->down) return;                            // 自动重复的按下
         *p = (Press){.down = YES, .down_ts = ts, .down_at = now(), .gen = p->gen + 1};
-        if (other->down) {                              // 组合键（iPad 上 Home+电源 = 截屏/强制重启）：两边都作废
+        if (other->down) {                              // 组合键（同 iPad：Home+电源 = 截屏）：两边的单键动作都作废
             p->consumed = other->consumed = YES;
             cancel_home_pending();
-            os_log(logger, "Home 与电源键同时按下，忽略");
+            // 只在桌面、屏幕亮着时截屏：发 ⌘⇧3，由系统截图（存桌面、带快门声和缩略图，同 Mac 的快捷键设置）。
+            // 按住不放到 10 秒的强制重启由固件处理，不受影响
+            if (pref_bool(HOME_DOMAIN, CFSTR("ComboScreenshot"), YES) && awake_for_press() &&
+                session_state() == SESSION_DESKTOP) {
+                post_key(0x14 /* kVK_ANSI_3 */, kCGEventFlagMaskCommand | kCGEventFlagMaskShift);
+                os_log(logger, "Home 与电源键同时按下：截屏");
+            } else {
+                os_log(logger, "Home 与电源键同时按下，忽略");
+            }
             return;
         }
         if (!awake_for_press()) {                       // 熄屏、睡眠中、刚唤醒：这一下只是唤醒，系统照常处理

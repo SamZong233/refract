@@ -1,5 +1,5 @@
 // appleh6camerad：H6 摄像头守护进程。后端为 iOS 15 的 H6ISP.mediacapture，经 XPC 把帧（IOSurface）发给 DAL 插件
-// 协议（字典）：op=list -> {devices:[{uid,name,formats:[{w,h,minfps,maxfps}]}]}；
+// 协议（字典）：op=list -> {devices:[{uid,name,back,formats:[{w,h,minfps,maxfps}]}]}（back=后置，插件据此报 Location）；
 //              op=start{dev,fmt,max,min} / rate{dev,max,min} / stop{dev} -> {err}
 //              守护进程推送 op=frame{dev,surf,host(mach 时基)}，要求插件回执（空回复即可）：每个客户端最多
 //              MAX_INFLIGHT 帧没回执，再多就对这个客户端丢帧，App 卡住时 XPC 队列不会无限堆积；
@@ -85,6 +85,7 @@ typedef struct {
     CFTypeRef fig;
     CMBufferQueueRef queue;
     int flip;                   // 传感器装反：R=90 时出帧前转 180°
+    int back;                   // 后置（背对用户）：插件报 kCMIODevicePropertyLocationExternalDevice，不报装在屏幕上
     int active;                 // 当前 ISP 格式号，-1 = 未开流
     int req;                    // 订阅者共用的格式（fmts 下标），-1 = 从未成功开流；被抢占后按它恢复
     double reqMax, reqMin;      // 最近一次请求的帧率
@@ -99,7 +100,7 @@ typedef struct {
 
 static Dev devs[] = {
     {.name = "FaceTime HD Camera", .ispStream = 1, .active = -1, .req = -1},
-    {.name = "iSight Camera", .ispStream = 0, .flip = 1, .active = -1, .req = -1},
+    {.name = "iSight Camera", .ispStream = 0, .flip = 1, .back = 1, .active = -1, .req = -1},
 };
 #define NDEV 2
 
@@ -598,6 +599,7 @@ static xpc_object_t listReply(void)
         xpc_object_t e = xpc_dictionary_create(0, 0, 0), fa = xpc_array_create(0, 0);
         xpc_dictionary_set_string(e, "uid", devs[d].uid);
         xpc_dictionary_set_string(e, "name", devs[d].name);
+        xpc_dictionary_set_bool(e, "back", devs[d].back != 0);
         for (int i = 0; i < devs[d].nfmts; i++) {
             xpc_object_t f = xpc_dictionary_create(0, 0, 0);
             xpc_dictionary_set_int64(f, "w", devs[d].fmts[i].w);

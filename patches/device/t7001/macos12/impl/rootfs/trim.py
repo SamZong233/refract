@@ -388,6 +388,14 @@ if [ "$SIRI" = 1 ] && ! done_ Siri; then
   else fail Siri; fi
 fi
 
+# 触摸滚动线性跟手：关掉滚轮式滚动加速（-1，同"系统设置"里鼠标滚动加速的关闭值；本机只有触摸屏）。
+# 上机实测：不关时划得稍快内容就飞出去，hidutil 临时设 -1 后明显变准
+if ! done_ ScrollAccel; then
+  if /usr/bin/defaults write -g com.apple.scrollwheel.scaling -float -1; then
+    mark ScrollAccel; say "滚动加速：已关（下次登录生效）"
+  else fail ScrollAccel; fi
+fi
+
 if [ "$TRANSPARENCY" = 1 ] && ! done_ ReduceTransparency; then
   /usr/bin/defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null
   if [ "$(/usr/bin/defaults read com.apple.universalaccess reduceTransparency 2>/dev/null)" = 1 ]; then
@@ -461,8 +469,8 @@ def firstlogin_job():
 
 
 def per_user(flags):
-    """要不要装首次登录代理。"""
-    return flags["visual_defaults"] or flags["trim_siri_suggestions"] or flags.get("reduce_transparency", False)
+    """要不要装首次登录代理：总要装（关滚动加速是触摸屏必需的，不受开关控制）。"""
+    return True
 
 
 def _write(path, data, mode):

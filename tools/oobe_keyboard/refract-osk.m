@@ -1,9 +1,9 @@
 // 屏幕键盘：J81 没有实体键盘，Language Chooser、设置助理、登录窗口和桌面要输入时用。
-//   refract-osk --login    LaunchAgent（LoginWindow 会话）：登录窗口（含 Language Chooser）键盘一直显示，输密码用；
-//                          点收起键后留一个浮动圆按钮，点它再弹出
+//   refract-osk --login    LaunchAgent（LoginWindow 会话）：登录窗口（含 Language Chooser）先弹出右下角的数字键盘
+//                          （全键盘会挡住密码框），点"全键盘"换成完整键盘，收起后留一个浮动圆按钮
 //   refract-osk --desktop  LaunchAgent（Aqua 会话）：设置助理期间同上（一直显示）；设置完成后的桌面上由菜单栏的
 //                          键盘按钮和常驻的浮动圆按钮开关（登录时恢复上次注销/关机时的开关状态；偏好见 osk_launcher.m）；
-//                          锁屏时键盘抬到锁屏界面上方
+//                          锁屏时同登录窗口：右下角的数字键盘，抬到锁屏界面上方；解锁后回到锁屏前的全键盘状态
 //   refract-osk --grant    LaunchDaemon（root）：每次开机在系统 TCC 库给本程序授权 PostEvent/Accessibility（按本程序的
 //                          签名要求）；设置完成前守着控制台用户，设置助理换到 _mbsetupuser 会话时 kickstart 那边的 agent
 //   --menubar              （与 --desktop、--grant 同用）把"菜单栏不自动隐藏、全屏时也显示"设成默认值，只设一次，
@@ -154,6 +154,7 @@ NSPanel *OSKMakePanel(BOOL opaque) {
 // 登录窗口、设置助理、锁屏：手动锁屏界面是 loginwindow 的 2000/2001 层，键盘要在它们之上，用屏蔽层 + 2
 // （转屏遮罩 rotate_overlay.m 在 +3）。
 static BOOL gShielded = YES;        // main 按模式设好之前保守地用屏蔽层
+static BOOL gLoginWindow;          // --login：登录窗口会话（默认用数字键盘）
 NSWindowLevel OSKPanelLevel(void) {
     return gShielded ? CGShieldingWindowLevel() + 2 : NSStatusWindowLevel;
 }
@@ -184,7 +185,7 @@ NSString *OSKLocalized(NSString *key) {
             @"On-Screen Keyboard": @"屏幕键盘",
             @"Show or Hide On-Screen Keyboard": @"显示或收起屏幕键盘",
             @"Delete": @"删除", @"Return": @"换行", @"Shift": @"上档", @"Space": @"空格",
-            @"Next Input Source": @"切换输入法", @"Hide Keyboard": @"收起键盘",
+            @"Next Input Source": @"切换输入法", @"Hide Keyboard": @"收起键盘", @"Full Keyboard": @"全键盘",
             @"Drag to move the keyboard": @"拖动可移动键盘",
             @"Comma": @"逗号", @"Period": @"句号", @"Undo": @"撤销", @"Redo": @"重做",
             @"Numbers and Symbols": @"数字和符号", @"More Symbols": @"更多符号", @"Numbers": @"数字",
@@ -427,6 +428,9 @@ void OSKRegionsStart(void) {
 
 // ---- 显示状态 ----
 // 键盘贴屏幕底边、整屏宽（盖住程序坞）；按住收起键拖动可以抬高（位置记在偏好 KeyboardLift），拖回底边附近吸回停靠。
+// 输密码的场合（锁屏、登录窗口）默认换成数字键盘：一块小面板停在右下角，不挡居中的密码框；"全键盘"换成上面的
+// 完整键盘，完整键盘的收起键回到数字键盘，数字键盘的收起键（或浮动按钮）才真正收起。
+#define PAD_MARGIN 16.0     // 数字键盘离屏幕右边、底边的距离（点）
 @interface OSKController : NSObject <OSKKeyboardDelegate>
 - (instancetype)initKiosk:(BOOL)kiosk;
 - (void)fit;
@@ -439,6 +443,7 @@ void OSKRegionsStart(void) {
 @implementation OSKController {
     BOOL _kiosk;                // 登录窗口、设置助理：键盘默认显示，没有菜单栏按钮
     BOOL _shown, _locked, _shownBeforeLock;
+    BOOL _pad;                  // 面板是数字键盘（显示或收起时都记着，下次显示照它）
     NSPanel *_panel;
     OSKKeyboardView *_board;
     OSKLauncher *_launcher;
@@ -452,13 +457,16 @@ void OSKRegionsStart(void) {
         _panel = OSKMakePanel(YES);    // 不透明：WindowServer 不用和下面的窗口混合
         _board = [[OSKKeyboardView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
         _board.delegate = self;
+        _pad = gLoginWindow;    // 登录窗口：输密码用数字键盘
+        _board.pad = _pad;
         _panel.contentView = _board;
         _lift = MAX(0, [OSKDefaults() doubleForKey:@"KeyboardLift"]);
         __weak OSKController *weakSelf = self;
         _launcher = [[OSKLauncher alloc] initWithMenuBar:!kiosk action:^{ [weakSelf toggle]; }];
         _launcher.onShowWhileLocked = ^(NSWindow *window) { raiseOverLockScreen(window); };
         [self fit];
-        // 登录窗口、设置助理：一直先显示。桌面：照上次注销或关机时的样子（偏好 KeyboardVisible，默认收起）
+        // 设置助理：一直先显示。登录窗口：先显示数字键盘（全键盘会挡住密码框，上机反馈）。
+        // 桌面：照上次注销或关机时的样子（偏好 KeyboardVisible，默认收起）
         if (kiosk || [OSKDefaults() boolForKey:@"KeyboardVisible"]) [self setShown:YES animated:NO];
     }
     return self;
@@ -472,6 +480,21 @@ void OSKRegionsStart(void) {
     return NSMakeRect(NSMinX(_screen), NSMinY(_screen) + MIN(MAX(lift, 0), [self maxLift]), NSWidth(_screen), _height);
 }
 
+// 数字键盘停在右下角：macOS 12 的密码框水平居中、在屏幕中线稍下，1024×768 横屏时面板（264 × 264）的左边在
+// x = 744，离密码框右端还有一百多点
+- (NSRect)padFrame {
+    NSSize size = [OSKKeyboardView padSize];
+    return NSMakeRect(NSMaxX(_screen) - PAD_MARGIN - size.width, NSMinY(_screen) + PAD_MARGIN, size.width, size.height);
+}
+
+- (NSRect)targetFrame {         // 显示时面板该在的位置
+    return _pad ? [self padFrame] : [self frameWithLift:_lift];
+}
+
+- (BOOL)passwordEntry {         // 锁屏、登录窗口：默认用数字键盘
+    return _locked || gLoginWindow;
+}
+
 // 开机时 agent 常比 WindowServer 配好屏幕早起来（没有屏幕、面板尺寸为 0），换分辨率、转屏后点数也会变：
 // 屏幕参数变了就重新铺；屏幕没变不动（保留用户拖动的位置）
 - (void)fit {
@@ -481,7 +504,7 @@ void OSKRegionsStart(void) {
     _screen = frame;
     _visibleTop = NSMaxY(screen.visibleFrame);
     _height = [OSKKeyboardView heightForScreen:frame];
-    [_panel setFrame:[self frameWithLift:_lift] display:_shown];
+    [_panel setFrame:[self targetFrame] display:_shown];
     if (_shown) [_board prepare];
     [self publishRegion];
     [_launcher screenChanged];
@@ -490,7 +513,7 @@ void OSKRegionsStart(void) {
 // 键盘在触摸插件那里的区域：显示中就是最终停靠的位置（动画途中也按终点算，手指落在正滑上来的键盘上照样按住），
 // 收起时一开始就清掉
 - (void)publishRegion {
-    NSRect frame = _shown ? [self frameWithLift:_lift] : NSZeroRect;
+    NSRect frame = _shown ? [self targetFrame] : NSZeroRect;
     OSKSetRegion(OSKRegionKeyboard, frame);
     _launcher.keyboardFrame = frame;    // 浮动按钮让到键盘上方（收起时回到原位）
 }
@@ -503,6 +526,33 @@ void OSKRegionsStart(void) {
     } completionHandler:done];
 }
 
+// 直接放到 frame：先用零时长的动画组顶掉进行中的位移动画（否则它跑完会把窗口拉回旧终点），再立即设好
+- (void)placeAt:(NSRect)frame {
+    [self animateTo:frame duration:0 then:nil];
+    [_panel setFrame:frame display:YES];
+}
+
+// 数字键盘 ↔ 全键盘。尺寸一变图层树就整个重建，不能边动画边改尺寸：显示中先在底边下方换好尺寸，再滑上来
+// （只动位置）；收起时只换尺寸，下次显示按新的样子
+- (void)usePad:(BOOL)pad animated:(BOOL)animated {
+    if (pad == _pad) return;
+    _pad = pad;
+    _board.pad = pad;
+    NSRect target = [self targetFrame];
+    if (!_shown) {
+        [_panel orderOut:nil];      // 收起动画可能还没跑完：直接收掉
+        [self placeAt:target];
+        return;
+    }
+    animated = animated && OSKAnimationsEnabled() && !NSIsEmptyRect(_screen);
+    NSRect start = target;
+    if (animated) start.origin.y = NSMinY(_screen) - NSHeight(target);
+    [self placeAt:start];
+    [_board prepare];
+    [self publishRegion];           // 触摸区域、浮动按钮的避让都按新面板的终点
+    if (animated) [self animateTo:target duration:0.25 then:nil];
+}
+
 // 显示：从屏幕底边下滑上来（300 ms）；收起：滑下去（220 ms）后 orderOut。动的是窗口位置，WindowServer 直接挪
 // 已有的窗口内容，键盘本身不重画
 - (void)setShown:(BOOL)shown animated:(BOOL)animated {
@@ -513,7 +563,7 @@ void OSKRegionsStart(void) {
     _shown = shown;
     // 记下桌面上用户自己选的状态；锁屏时的强制显示和登录窗口、设置助理阶段不算
     if (!_kiosk && !_locked) [OSKDefaults() setBool:shown forKey:@"KeyboardVisible"];
-    NSRect target = [self frameWithLift:_lift], below = target;
+    NSRect target = [self targetFrame], below = target;
     below.origin.y = NSMinY(_screen) - NSHeight(target);
     animated = animated && OSKAnimationsEnabled() && !NSIsEmptyRect(_screen);
     // 先告诉启动按钮键盘停在哪（浮动按钮若要出现，一出来就在键盘上方），再改显示状态
@@ -540,7 +590,9 @@ void OSKRegionsStart(void) {
     }];
 }
 
+// 菜单栏、浮动按钮：开关键盘。输密码的场合弹出的总是数字键盘
 - (void)toggle {
+    if (!_shown && [self passwordEntry]) [self usePad:YES animated:NO];
     [self setShown:!_shown animated:YES];
 }
 
@@ -549,8 +601,14 @@ void OSKRegionsStart(void) {
     [_launcher raise];
 }
 
+// 收起键：输密码的场合，全键盘先回到数字键盘；其余情况收起
 - (void)keyboardDismiss {
-    [self setShown:NO animated:YES];
+    if (!_pad && [self passwordEntry]) [self usePad:YES animated:YES];
+    else [self setShown:NO animated:YES];
+}
+
+- (void)keyboardExpand {
+    [self usePad:NO animated:YES];
 }
 
 - (void)keyboardDragBegan {
@@ -572,8 +630,9 @@ void OSKRegionsStart(void) {
     [self publishRegion];       // 拖动途中不发（手指一直按着，用不上），松手后按停下的位置发
 }
 
-// 锁屏：输密码要用键盘，所以强制显示、换到屏蔽层并抬到锁屏空间
+// 锁屏：换到屏蔽层，弹出右下角的数字键盘（全键盘会挡住密码框，上机反馈）并抬到锁屏空间
 - (void)screenLocked {
+    BOOL again = _locked;           // 重复的锁屏通知：不动用户在锁屏上收起或换过的键盘
     if (!_locked) _shownBeforeLock = _shown;
     _locked = YES;
     OSKSetShielded(YES);
@@ -581,9 +640,11 @@ void OSKRegionsStart(void) {
     [_launcher applyLevel];
     _launcher.locked = YES;
     [self fit];
-    [self setShown:YES animated:NO];
-    [_panel orderFrontRegardless];
-    raiseOverLockScreen(_panel);
+    if (again) return;
+    // 桌面上的全键盘先收掉（窗口还在用户空间），换成数字键盘后重新显示：setShown 会把它抬到锁屏空间
+    [self setShown:NO animated:NO];
+    [self usePad:YES animated:NO];
+    [self setShown:YES animated:YES];
 }
 
 // 解锁：窗口移出锁屏空间、回到桌面层级，键盘恢复锁屏前的显示状态（锁屏时用户收起或弹出过都不算）
@@ -596,7 +657,14 @@ void OSKRegionsStart(void) {
     _panel.level = OSKPanelLevel();
     [_launcher applyLevel];
     _launcher.locked = NO;
-    if (!_kiosk) [self setShown:_shownBeforeLock animated:NO];
+    // 数字键盘不留到桌面（登录窗口会话除外，那里一直是输密码的场合）：先收起再换回全键盘，免得闪一下全键盘；
+    // 再恢复锁屏前的显示状态（设置助理期间保持当前的显示与否）
+    BOOL show = _kiosk ? _shown : _shownBeforeLock;
+    if (_pad && !gLoginWindow) {
+        [self setShown:NO animated:NO];
+        [self usePad:NO animated:NO];
+    }
+    [self setShown:show animated:NO];
     [self raise];
     OSKRegionsRefresh(YES);
 }
@@ -631,6 +699,7 @@ int main(int argc, char **argv) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         // 登录窗口（含 Language Chooser）和设置助理期间没有可用的菜单栏，键盘常驻；设置完成后的桌面由菜单栏按钮开关
         BOOL kiosk = login || access(SETUP_DONE, F_OK) != 0;
+        gLoginWindow = login;
         if (!kiosk && menubar) seedMenuBarDefaults(kCFPreferencesCurrentUser);
         OSKSetShielded(kiosk);          // 桌面用状态栏层，登录窗口、设置助理用屏蔽层（见 OSKPanelLevel）
         OSKRegionsStart();

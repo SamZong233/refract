@@ -8,7 +8,8 @@
 //         拖文件），按住满 HoldToDragDelay 时发一次 Darwin 通知 com.refract.touch.dragmode（只是通知，
 //         提示界面由别的进程决定要不要做）；没移动就在抬起时出单击，不动按住超过 LongPress 再抬起出右键（可关）。
 //         从屏幕边缘握持带里落下的单指移动时不滚动（握持的拇指滑动不该翻页），照旧按左键拖拽。
-//         OneFingerScroll=NO 或 HoldToDrag>0 时退回旧行为（移动即拖拽 / 按住即按左键）。
+//         以上是 OneFingerScroll=YES 时的行为；默认 NO（或 HoldToDrag>0）：单指移动即左键拖拽（拖窗口、拉选择框、选字），
+//         HoldToDrag>0 时不动按住即按左键。
 //         点击/拖拽只看位移，时间只用事件自带的时间戳，系统卡顿时事件成批晚到也不会把轻点变成拖拽。
 //         两次轻点离得近时第二次落在第一次的位置（双击）。
 //   窗口按钮吸附：另一个会话代理把最前窗口红黄绿三个按钮的外接框发布成 Darwin 通知 com.refract.winbuttons
@@ -213,10 +214,11 @@ static const NumberKey NUMBER_KEYS[] = {
     {"PinchThreshold", offsetof(Config, pinch_threshold), 20, 5, 200},  // pt：两指间距变化超过（且大于整体平移）即捏合
     // 诊断用：缩放量写进 Scale 事件的哪个轴（0 X，1 Y，2 Z）。默认 Z，同原生触控板，依据见 zoom()
     {"PinchAxis", offsetof(Config, pinch_axis), 2, 0, 2},
-    // 内容移动的 pt / 手指移动的 pt（1 = 内容贴着手指走）。上机实测不是 1:1 时按比例改这个
-    {"ScrollSpeed", offsetof(Config, scroll_speed), 1, 0.25, 8},
+    // 滚动增益（像鼠标 DPI）：手指移动 1 pt 发出的精确滚动量。理论上 1 = 内容贴着手指走，但 21G115 上机实测
+    // 1 时划一点内容就走很远、0.25 仍偏快（应用端还有一层放大，原因未查清），默认取 0.1，下限放到 0.01 便于细调
+    {"ScrollSpeed", offsetof(Config, scroll_speed), 0.1, 0.01, 8},
     {"MomentumDecay", offsetof(Config, momentum_decay), 0.998, 0.99, 0.9995},  // 惯性每毫秒保留的速度比例（同 UIScrollView）
-    {"MomentumMinVelocity", offsetof(Config, momentum_min), 300, 50, 5000},    // 滚动 pt/秒：抬手速度低于不出惯性（甩动才有）
+    {"MomentumMinVelocity", offsetof(Config, momentum_min), 300, 50, 5000},    // 手指 pt/秒：抬手速度低于不出惯性（甩动才有）
     // pt：轻点离窗口按钮框（量到框的边）不超过这么远就吸附到按钮中心。默认 8：框本身已有十几 pt 高，再大就会把
     // 标题栏下方工具栏/标签页上的点按也吸过去
     {"SnapRadius", offsetof(Config, snap_radius), 8, 0, 40},
@@ -233,7 +235,8 @@ static const BoolKey BOOL_KEYS[] = {
     {"PinchEnabled", offsetof(Config, pinch_enabled), true},   // 关掉后捏合仍识别（不出滚动），只是不发缩放
     {"Momentum", offsetof(Config, momentum), true},
     {"Smoothing", offsetof(Config, smoothing), true},
-    {"OneFingerScroll", offsetof(Config, one_finger_scroll), true},   // 单指先移动 = 滚动（HoldToDrag>0 时不生效）
+    {"OneFingerScroll", offsetof(Config, one_finger_scroll), false},  // YES：单指先移动 = 滚动、按住再移动 = 拖拽（HoldToDrag>0 时不生效）。
+    // 默认关：上机按住转拖拽不可靠，桌面拉选择框、拖窗口都被滚动吃掉，单指照旧当鼠标，滚动用双指
     {"WindowButtonSnap", offsetof(Config, window_snap), true},        // 轻点吸附到最前窗口的红黄绿按钮
     // 滚动方向再反一次。默认内容跟着手指走，并按 refract-rotate 发布的"自然滚动"偏好补偿；上机方向反了时打开
     {"ScrollInvert", offsetof(Config, scroll_invert), false},
@@ -855,7 +858,7 @@ static bool snap_to_window_buttons(const Proxy *p, Spot px, Spot *out) {
 // refract-rotate 报告控制台用户关了"自然滚动"时 WindowServer 会把方向反过来，这里先反一次抵消；ScrollInvert 再反一次
 static double scroll_sign(Proxy *p) {
     bool flip = poll_state(p->scrolldir_token, &p->scrolldir_state) == SCROLLDIR_TRADITIONAL;
-    return flip != p->cfg.scroll_invert ? -1 : 1;
+    return flip != p->cfg.scroll_invert ? 1 : -1;   // 上机实测：不取反时方向与手指相反，基准方向取 -1
 }
 
 // ---- 输出 ----
@@ -1253,7 +1256,7 @@ static void scroll_end(Proxy *p, uint64_t ts) {
     const Config *c = &p->cfg;
     scroll(p, ts, 0, 0, PHASE_ENDED, 0);
     if (c->momentum && set_scroll_momentum && p->momentum_timer && elapsed(p->t_moved, ts) <= LIFT_STILL &&
-        hypot(p->vx, p->vy) >= c->momentum_min)
+        hypot(p->vx, p->vy) / c->scroll_speed >= c->momentum_min)   // 门限按手指速度算，不随 ScrollSpeed 变
         momentum_start(p);
 }
 

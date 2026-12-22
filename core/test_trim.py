@@ -110,7 +110,7 @@ class SettingsTests(unittest.TestCase):
         flags = trim.enabled(SimpleNamespace(t={"trim_find_my": True}))
         self.assertTrue(flags["trim_find_my"])
         self.assertFalse(flags["visual_defaults"])
-        self.assertFalse(trim.per_user(flags))
+        self.assertTrue(trim.per_user(flags))          # 关滚动加速总要做
 
     def test_wallpaper_prefers_listed_solid_colors(self):
         with tempfile.TemporaryDirectory() as mac:

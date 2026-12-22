@@ -19,6 +19,12 @@
 //
 // 三种运行方式：
 //   1. 开启（allow 文件在）：设口令 + 看门狗。
+//      · 首次设口令：SEP 要至少录过一个指纹才发解锁令牌（上机实测：首次开机还在设置助理/刚登录、没录指纹时，
+//        旧版闭环 60 轮"设口令→看令牌→清口令"全部落空，用掉 60 次预算后退出；录好指纹再重启任务立即成功）。
+//        所以先用 bioutil -c -s 数已录入的指纹：一个都没有就常驻等待，不设口令、不扣预算，每分钟查一次；
+//        有指纹（或数不出来）再试一批，最多 SETUP_ROUNDS 轮。一批落空后设备包已清回无口令，继续常驻等待：
+//        录入数变化、解锁/登录通知时再试一批（两批之间至少隔 SETUP_GAP_MIN 秒，逐次翻倍），
+//        首次设口令最多用到预算只剩 WATCHDOG_RESERVE 次，余下留给看门狗。
 //      · 令牌丢了（位 3 空）且没有锁定位：重新发令牌。先"锁上设备包再用口令解开"（不改口令、不改包），
 //        不行再"清口令重设"（改口令，计入每次开机的预算 MAX_SECRET_CHANGES_PER_BOOT）。失败指数退避，
 //        连续失败 MAX_FAIL_STREAK 次后不再碰 SEP（口令错时每次解锁都会累加 AKS 的失败计数）。
@@ -33,11 +39,14 @@
 //
 // biometrickitd 把真实状态报给 loginwindow（biometrickit.py 只补位 9），令牌丢了/锁定时界面会如实提示"需要输入密码"。
 // 必须等 biometrickitd 起来后再设口令：太早设，SEP 不发解锁令牌。
-// launchd 任务用 KeepAlive{SuccessfulExit=false}：放弃/未开启时 exit 0 不会被反复拉起。
+// launchd 任务用 KeepAlive{SuccessfulExit=false}：放弃/未开启时 exit 0 不会被反复拉起；
+// 等指纹录入时进程一直在（每 SETUP_TICK 秒醒一次），不靠 launchd 重拉。
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -69,6 +78,14 @@
 #define PLIST_FILE  "/Library/LaunchDaemons/com.refract.kbtoken.plist"   // 在 Data 卷上，重装系统卷不会删
 #define JOB_TARGET  "system/com.refract.kbtoken"
 #define MAX_SECRET_CHANGES_PER_BOOT 64     // 每次开机最多改几轮口令（首次设口令的闭环也从这里扣）
+#define WATCHDOG_RESERVE 16                // 首次设口令最多用到预算只剩这么多，余下留给看门狗
+#define SETUP_ROUNDS   6                   // 首次设口令一批最多几轮"设口令→看令牌→清口令"
+#define SETUP_TICK     5                   // 等待期间多久醒一次（看解锁/登录通知）
+#define SETUP_POLL     60                  // 等待期间多久数一次已录入的指纹
+#define SETUP_GAP_MIN  300                 // 两批首次设口令之间至少隔多久（逐次翻倍）
+#define SETUP_GAP_MAX  3600
+#define BIOUTIL_PATH   "/usr/bin/bioutil"
+#define BIOUTIL_TIMEOUT 20                 // bioutil 超过这么久没跑完就杀掉，按"判断不了"算
 #define MAX_FAIL_STREAK 8                  // 连续重设失败这么多次就不再碰 SEP
 #define LEGACY_MAX_UNLOCK_FAILS 3          // 未开启模式下用旧口令解锁最多失败几次
 #define BACKOFF_MIN   3
@@ -101,6 +118,72 @@ static int sks_state(void) {
     IOServiceClose(c);
     if (kr || outn < 4) return -1;
     return (int)((uint32_t)out[0] | (uint32_t)out[1] << 8 | (uint32_t)out[2] << 16 | (uint32_t)out[3] << 24);
+}
+
+extern char **environ;
+
+// 所有用户已录入的指纹数：跑 bioutil -c -s（root 才能数所有用户）。bioutil 经 BiometricKit 的 identities:
+// 问 biometrickitd，与触控 ID 面板看到的是同一份列表（21G115 的 bioutil：没有指纹时打印
+// "There are no fingerprints in the system."，否则每个用户一段 "User <uid>:" + "<n> fingerprint(s)"）。
+// 返回 >=0 指纹数；-1 = 判断不了（bioutil 起不来、超时、被信号杀掉、输出认不出）。
+// stdin 接 /dev/null；守护进程没有控制终端，bioutil 若要读密码会直接失败，不会卡住
+static int enrolled_count(void) {
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+    posix_spawn_file_actions_addclose(&fa, fds[0]);
+    posix_spawn_file_actions_addclose(&fa, fds[1]);
+    char *argv[] = {"bioutil", "-c", "-s", NULL};
+    pid_t pid;
+    int rc = posix_spawn(&pid, BIOUTIL_PATH, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    if (rc != 0) {
+        close(fds[0]);
+        return -1;
+    }
+    char out[4096];
+    size_t len = 0;
+    int bad = 0;                                           // 超时、读错或输出过长：杀掉，按判断不了算
+    time_t deadline = time(NULL) + BIOUTIL_TIMEOUT;
+    for (;;) {
+        time_t now = time(NULL);
+        if (now >= deadline) { bad = 1; break; }
+        struct pollfd p = {.fd = fds[0], .events = POLLIN};
+        int pr = poll(&p, 1, (int)(deadline - now) * 1000);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) { bad = 1; break; }
+        ssize_t n = read(fds[0], out + len, sizeof out - 1 - len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { bad = 1; break; }
+        if (n == 0) break;                                 // EOF：bioutil 写完了
+        len += (size_t)n;
+        if (len >= sizeof out - 1) { bad = 1; break; }
+    }
+    close(fds[0]);
+    if (bad) kill(pid, SIGKILL);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (bad || !WIFEXITED(status)) return -1;
+    out[len] = 0;
+    if (strstr(out, "There are no fingerprints")) return 0;
+    int total = 0, found = 0;
+    for (char *p = out; (p = strstr(p, " fingerprint(s)")) != NULL; p++) {
+        char *q = p;
+        while (q > out && q[-1] >= '0' && q[-1] <= '9') q--;
+        if (q == p || p - q > 6) continue;                 // 前面不是数字（或长得离谱）就不算
+        total += atoi(q);
+        found = 1;
+    }
+    return found ? total : -1;
 }
 
 static int cf_bool(CFTypeRef v, int *out) {
@@ -375,11 +458,11 @@ static int boot_id(char *out, size_t cap) {
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
-// 每次开机的改口令预算：文件里存 "开机标识 已用次数"，标识变了就从 0 算。成功扣一次返回 1
-static int budget_take(void) {
-    char boot[64], saved[64] = "";
+// 每次开机的改口令预算：文件里存 "开机标识 已用次数"，标识变了就从 0 算。
+// 本次开机（boot）已用了几次；坏文件按已用尽算
+static int budget_used(const char *boot) {
+    char saved[64] = "";
     int used = 0;
-    if (boot_id(boot, sizeof boot) != 0) return 0;
     int fd = open(BUDGET_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) {
         char buf[128] = {0};
@@ -391,10 +474,26 @@ static int budget_take(void) {
         }
     }
     if (strcmp(saved, boot) != 0) used = 0;
+    return used;
+}
+
+// 本次开机还剩几次；读不到开机标识按 0 算
+static int budget_left(void) {
+    char boot[64];
+    if (boot_id(boot, sizeof boot) != 0) return 0;
+    int used = budget_used(boot);
+    return used >= MAX_SECRET_CHANGES_PER_BOOT ? 0 : MAX_SECRET_CHANGES_PER_BOOT - used;
+}
+
+// 成功扣一次返回 1
+static int budget_take(void) {
+    char boot[64];
+    if (boot_id(boot, sizeof boot) != 0) return 0;
+    int used = budget_used(boot);
     if (used >= MAX_SECRET_CHANGES_PER_BOOT) return 0;
     used++;
     unlink(BUDGET_FILE);
-    fd = open(BUDGET_FILE, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = open(BUDGET_FILE, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return 0;                                  // 记不下来就不动 SEP
     char line[128];
     int len = snprintf(line, sizeof line, "%s %d\n", boot, used);
@@ -577,6 +676,12 @@ static int status_cmd(void) {
         printf("SEP SKS 状态：%#x（解锁令牌%s，锁定位 %#x）\n", s, (s & 0x8) ? "在" : "不在", s & LOCK_BITS);
     else
         printf("SEP SKS 状态：读不到\n");
+    int fingers = enrolled_count();
+    if (fingers >= 0)
+        printf("已录入的指纹（bioutil -c -s）：%d 个\n", fingers);
+    else
+        printf("已录入的指纹（bioutil -c -s）：数不出来\n");
+    printf("本次开机还能改口令：%d 次（首次设口令最多用到剩 %d 次）\n", budget_left(), WATCHDOG_RESERVE);
     printf("口令文件 %s：%s\n", PASS_FILE, access(PASS_FILE, F_OK) == 0 ? "在" : "不在");
     printf("旧口令文件 %s：%s\n", STALE_FILE, access(STALE_FILE, F_OK) == 0 ? "在" : "不在");
     printf("launchd 任务 %s：%s\n", PLIST_FILE, access(PLIST_FILE, F_OK) == 0 ? "在" : "不在");
@@ -638,6 +743,95 @@ static int clear_passcode_cmd(int confirmed) {
     return 0;
 }
 
+enum { BURST_TOKEN, BURST_MISSED, BURST_HAS_PASS, BURST_STOP };
+
+// 首次设口令的一批：最多 SETUP_ROUNDS 轮"设口令 → 看令牌 → 清口令"，每轮扣一次预算。
+//   BURST_TOKEN    令牌到了；或清不掉口令（口令留在包上，交给看门狗补发令牌）
+//   BURST_MISSED   这批没等到令牌（或中途发现指纹被删光、读不到设备包状态）；设备包已是无口令，以后可以再试
+//   BURST_HAS_PASS 设之前发现设备包已带口令：不改（可能上锁），交给看门狗用口令文件
+//   BURST_STOP     不能再试：双系统检查不过、预算只剩留给看门狗的部分、设口令出错
+static int setup_burst(change_t change, const char *pass) {
+    int n = (int)strlen(pass);
+    for (int i = 0; i < SETUP_ROUNDS; i++) {
+        if (i > 0) sleep(8);
+        int st = lock_state(NULL);
+        if (st == 0 || st == 1 || st == 2) return BURST_HAS_PASS;   // 只在无口令时设：有口令（可能上锁）时绝不改
+        if (st != 3) return BURST_MISSED;
+        if (i > 0 && enrolled_count() == 0) return BURST_MISSED;    // 第一轮前调用方刚数过
+        if (!passcode_change_allowed()) return BURST_STOP;          // 运行时双系统检查（C-04），每轮都查
+        if (budget_left() <= WATCHDOG_RESERVE) {
+            LOG("首次设口令已用到预算只剩 %d 次（留给看门狗），本次开机不再试", WATCHDOG_RESERVE);
+            return BURST_STOP;
+        }
+        if (!budget_take()) return BURST_STOP;
+        if (change(0, "", 0, pass, n, 0, NULL)) {
+            int after = lock_state(NULL);
+            LOG("设口令失败（设备包状态 %d）", after);
+            // 报错但口令其实设上了：口令在口令文件里，交给看门狗；否则不再试
+            return (after == 0 || after == 1 || after == 2) ? BURST_HAS_PASS : BURST_STOP;
+        }
+        sleep(2);
+        int s = sks_state();
+        if (s >= 0 && (s & 0x8)) return BURST_TOKEN;
+        if (change(0, pass, n, "", 0, 0, NULL)) return BURST_TOKEN;   // 清不掉：口令还在，交给看门狗补发令牌
+    }
+    return BURST_MISSED;
+}
+
+// 首次设口令（设备包无口令、口令已存进口令文件之后）：SEP 要先有录入的指纹才发解锁令牌。
+// 确认一个指纹都没有时只等，不设口令、不扣预算；有指纹或数不出来时试一批，落空就常驻等触发再试：
+//   · 指纹数从 0 变成有：马上试；
+//   · 指纹数增加、解锁/登录通知：记下来，离上一批至少 gap 秒后再试（gap 从 SETUP_GAP_MIN 逐次翻倍到 SETUP_GAP_MAX）。
+// 等待期间设备包一直是无口令（每批结束要么拿到令牌，要么清回无口令，清不掉就交给看门狗）。
+// 返回 1 = 进看门狗；0 = 放弃（本次开机不再试，设备包无口令）
+static int setup_passcode(change_t change, const char *pass) {
+    time_t next_burst = 0, next_poll = 0;
+    int gap = SETUP_GAP_MIN, known = -1, tried = 0, pending = 0, idle_logged = 0;
+    for (;; sleep(SETUP_TICK)) {
+        time_t now = time(NULL);
+        int event = atomic_exchange(&unlocked_event, 0), first_enroll = 0;
+        if (event) pending = 1;
+        if (now >= next_poll || event) {
+            int fingers = enrolled_count();
+            next_poll = time(NULL) + SETUP_POLL;
+            if (fingers >= 0) {
+                if (fingers != known) LOG("已录入的指纹：%d 个", fingers);
+                if (known == 0 && fingers > 0) first_enroll = 1;
+                else if (known > 0 && fingers > known) pending = 1;
+                known = fingers;
+            } else if (known < 0 && !tried) {
+                LOG("数不出已录入的指纹（bioutil -c -s），照常试一批");
+            }
+        }
+        if (known == 0) {                                  // 确认没有指纹（bioutil 偶尔失败时沿用上次的结果）
+            if (!idle_logged) LOG("还没有录入指纹，SEP 不会发解锁令牌：先不设口令（不扣预算），录入后再设");
+            idle_logged = 1;
+            continue;
+        }
+        idle_logged = 0;
+        if (tried && !first_enroll && !(pending && now >= next_burst)) continue;
+        tried = 1;
+        pending = 0;
+        int r = setup_burst(change, pass);
+        if (r == BURST_TOKEN) {
+            LOG("设备包已设口令，SEP 已发解锁令牌");
+            return 1;
+        }
+        if (r == BURST_HAS_PASS) {
+            LOG("设备包已带口令，交给看门狗");
+            return 1;
+        }
+        if (r == BURST_STOP) {
+            LOG("首次设口令停止（Touch ID 解锁不可用，密码登录不受影响）");
+            return 0;
+        }
+        next_burst = time(NULL) + gap;
+        LOG("这批没等到解锁令牌，设备包已清回无口令；常驻等待，录入指纹或解锁/登录后再试（最早 %d 秒后）", gap);
+        gap = gap * 2 > SETUP_GAP_MAX ? SETUP_GAP_MAX : gap * 2;
+        next_poll = 0;                                     // 下次醒来重新数指纹（这批里可能被删光）
+    }
+}
+
 // 开启：设口令 + 看门狗
 static int enabled_mode(void) {
     if (!build_matches()) {
@@ -658,6 +852,12 @@ static int enabled_mode(void) {
     }
     char pass[40] = "";
     if (st == 3 && !passcode_change_allowed()) return 0;   // 运行时双系统检查（C-04）；exit 0 不会被重拉
+    // 解锁/登录通知：首次设口令时当"可以再试一批"的提示，看门狗里当锁定复位的提示
+    int tok1, tok2, tok3;
+    dispatch_queue_t q = dispatch_get_global_queue(0, 0);
+    notify_register_dispatch("com.refract.unlocked", &tok1, q, ^(int t) { (void)t; atomic_store(&unlocked_event, 1); });   // refract-osk 在解锁/登录时发
+    notify_register_dispatch("com.apple.screenIsUnlocked", &tok2, q, ^(int t) { (void)t; atomic_store(&unlocked_event, 1); });
+    notify_register_dispatch("com.apple.sessionDidLogin", &tok3, q, ^(int t) { (void)t; atomic_store(&unlocked_event, 1); });
     if (st == 3) {
         // 口令必须设在 biometrickitd 启动之后：它先起来、SEP 的 Touch ID 子系统初始化过，设口令才发解锁令牌
         // （实测：口令设在 biometrickitd 启动前 3 秒 → SEP 状态只有位 9 0x200，指纹报 FingerOnTokenExpired；
@@ -677,38 +877,15 @@ static int enabled_mode(void) {
             LOG("口令文件写入失败，不设口令");
             return 0;
         }
-        // 太早设 SEP 不发令牌（状态缺位 3）。闭环：设完读状态，没有令牌就清掉口令等一会儿再设，最多约 10 分钟。
-        // 每轮都算进本次开机的改口令预算
-        int ok = 0;
-        for (int i = 0; i < 60 && !ok; i++) {
-            if (i > 0 && !passcode_change_allowed()) break;   // 第一轮刚查过
-            if (!budget_take()) break;
-            if (change(0, "", 0, pass, (int)strlen(pass), 0, NULL)) return 0;
-            sleep(2);
-            int s = sks_state();
-            if (s >= 0 && (s & 0x8)) { ok = 1; break; }
-            if (change(0, pass, (int)strlen(pass), "", 0, 0, NULL)) {
-                ok = 1;                                    // 清不掉：口令还在，交给看门狗补发令牌
-                break;
-            }
-            sleep(8);
-        }
-        if (!ok) {
-            LOG("SEP 一直不发解锁令牌，放弃（Touch ID 解锁不可用，密码登录不受影响）");
-            return 0;
-        }
+        if (!setup_passcode(change, pass)) return 0;       // 放弃时设备包已是无口令；exit 0 不会被重拉
     } else if (read_pass(pass, sizeof pass) != 0) {        // 守护进程被重拉，或开机时设备包已带口令：沿用口令文件
         LOG("设备包状态 %d，但没有可用的口令文件，退出", st);
         return 0;
     }
 
-    int tok1, tok2, tok3;
-    dispatch_queue_t q = dispatch_get_global_queue(0, 0);
-    notify_register_dispatch("com.refract.unlocked", &tok1, q, ^(int t) { (void)t; atomic_store(&unlocked_event, 1); });   // refract-osk 在解锁/登录时发
-    notify_register_dispatch("com.apple.screenIsUnlocked", &tok2, q, ^(int t) { (void)t; atomic_store(&unlocked_event, 1); });
-    notify_register_dispatch("com.apple.sessionDidLogin", &tok3, q, ^(int t) { (void)t; atomic_store(&unlocked_event, 1); });
+    atomic_store(&unlocked_event, 0);                      // 首次设口令期间的通知不带进看门狗（锁定复位只认之后的解锁）
     time_t event_at = 0, next_try = 0, next_lockout = 0, last_lockout = 0;
-    int backoff = BACKOFF_MIN, lockout_gap = LOCKOUT_GAP_MIN, fail_streak = 0;
+    int backoff = BACKOFF_MIN, lockout_gap = LOCKOUT_GAP_MIN, fail_streak = 0, holding = 0;
     for (;; sleep(2)) {
         time_t now = time(NULL);
         if (atomic_exchange(&unlocked_event, 0)) event_at = now;
@@ -723,7 +900,15 @@ static int enabled_mode(void) {
             if (last_lockout && now - last_lockout > LOCKOUT_GAP_MAX) lockout_gap = LOCKOUT_GAP_MIN;   // 久未复位，回落
         } else if (!missing || now < next_try) {
             continue;
+        } else if (fail_streak > 0 && enrolled_count() == 0) {
+            // 上次没补上，而且一个指纹都没有了（被删光）：SEP 不会发令牌，补发只会白扣预算、累加失败次数。
+            // 每分钟再数一次，不碰 SEP；只在上次失败后才数，令牌正常用掉后的补发不多跑 bioutil
+            if (!holding) LOG("令牌丢了，但已没有录入的指纹：先不补发，录入后再试");
+            holding = 1;
+            next_try = now + SETUP_POLL;
+            continue;
         }
+        holding = 0;
         int rc = rearm(change, pass);
         if (locked) {
             event_at = 0;

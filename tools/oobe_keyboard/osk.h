@@ -60,6 +60,7 @@ OSKGlyph *OSKIconGlyph(OSKIcon icon, CGFloat height, CGColorRef color, CGFloat s
 // ---- 键盘视图 ----
 @protocol OSKKeyboardDelegate <NSObject>
 - (void)keyboardDismiss;                // 点了收起键
+- (void)keyboardExpand;                 // 数字键盘上点了"全键盘"
 - (void)keyboardDragBegan;              // 按住收起键拖动：整块键盘上下移动（iPad 的"取消停靠"手势）
 - (void)keyboardDraggedBy:(CGFloat)dy;  // 相对拖动起点，向上为正
 - (void)keyboardDragEnded;
@@ -68,8 +69,12 @@ OSKGlyph *OSKIconGlyph(OSKIcon icon, CGFloat height, CGColorRef color, CGFloat s
 @interface OSKKeyboardView : NSView
 @property (weak) id<OSKKeyboardDelegate> delegate;
 + (CGFloat)heightForScreen:(NSRect)screen;
++ (NSSize)padSize;  // 数字键盘面板的尺寸（点），与屏幕无关
+// 数字键盘模式（锁屏、登录窗口输密码）：0–9、删除、换行、收起、"全键盘"。切换时清掉上档等状态、图层树作废，
+// 调用方随后把面板改成对应尺寸（padSize 或整屏宽 × heightForScreen）
+@property (nonatomic) BOOL pad;
 - (void)prepare;    // 显示前调用：尺寸变过就重建图层树（隐藏时不建，省内存和开机时间）
-- (void)reset;      // 收起时：抬起按住的键，清掉上档、大写锁定、修饰键，回到字母层
+- (void)reset;      // 收起时：抬起按住的键，清掉上档、大写锁定、修饰键，回到字母层（数字键盘模式不变）
 - (void)releaseKeys;    // 退出前：已经发了 keyDown 的键补发 keyUp（不改上档等状态）
 @end
 
